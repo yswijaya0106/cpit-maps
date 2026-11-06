@@ -3874,7 +3874,7 @@ def rantai_pasok_templat():
 
 @app.get("/api/rantai-pasok/rute")
 def rantai_pasok_rute(lon: float, lat: float, komoditas: str = "", jenis_prod: str = "",
-                      provinsi: str = "Sumatera Utara"):
+                      provinsi: str = "Sumatera Utara", volume_ton: Optional[float] = None):
     """komoditas kosong -> disimpulkan dari jenis_prod (JENIS_PROD ruas PETA KORIDOR yang diklik)."""
     if not komoditas:
         komoditas = rantai_pasok.komoditas_dari_jenis_prod(jenis_prod) or ""
@@ -3886,11 +3886,24 @@ def rantai_pasok_rute(lon: float, lat: float, komoditas: str = "", jenis_prod: s
         if not cur.fetchone()["ada"]:
             raise HTTPException(503, "Tabel simpul_rantai_pasok belum ada: jalankan scripts/import_simpul_rantai_pasok.py")
     try:
-        hasil = rantai_pasok.rute(provinsi, komoditas, lon, lat)
+        hasil = rantai_pasok.rute(provinsi, komoditas, lon, lat, volume_ton=volume_ton)
         hasil["jenis_prod_asal"] = jenis_prod or None
         return jsonable_encoder(hasil)
     except ValueError as e:
         raise HTTPException(400, str(e))
+
+
+@app.get("/api/rantai-pasok/rute/export/xlsx")
+def rantai_pasok_rute_export(lon: float, lat: float, komoditas: str = "", jenis_prod: str = "",
+                             provinsi: str = "Sumatera Utara", volume_ton: Optional[float] = None):
+    hasil = rantai_pasok_rute(lon, lat, komoditas, jenis_prod, provinsi, volume_ton)
+    isi = rantai_pasok.tulis_xlsx(hasil)
+    fname = f"koridor_komoditas_{hasil['komoditas']}_{datetime.now():%Y%m%d%H%M%S}.xlsx"
+    return StreamingResponse(
+        io.BytesIO(isi),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename={fname}"},
+    )
 
 
 def _ijd_score_dashboard(provinsi: str = "", tahun: int = 2026) -> dict:

@@ -1125,6 +1125,12 @@ slide #3). Feeds no score yet.
   `state.mapTool = "rantai-pasok"` (hooks in map-bootstrap.js and the overlay click
   handler). Graph is cached in `SharedCache("rantai_pasok_graf")` keyed by data
   version; ~13 s to build on staging, ~500 MB per worker once loaded.
+- Tahap 3–4 (same day): the route response also carries `pembanding` (SITIA corridors
+  used: km used ÷ corridor length + old AWP-1 CER; corridors ≤5 km not used) and a
+  per-ruas **CER usulan** (`_cer_ruas`): condition from PETA KORIDOR / IRI / `KON_*`,
+  `cer_awp1.hitung_komponen` per km, log scale, pangan = input volume × `price` sheet
+  harga on the ruas actually crossed, missing components (ACC; PFA when 0) reweighted.
+  Not the official AWP-1 CER. Export: `/api/rantai-pasok/rute/export/xlsx`.
 
 ## Multi-modal transport data (Darat/Laut/Udara)
 

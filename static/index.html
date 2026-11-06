@@ -1266,8 +1266,12 @@
             <label class="rp-label" for="rpKomoditas">Komoditas</label>
             <select id="rpKomoditas" class="rp-select"></select>
             <div class="rp-tahap-templat" id="rpTemplat"></div>
+            <label class="rp-label" for="rpVolume">Volume produksi di asal (ton/tahun, opsional)</label>
+            <input type="number" id="rpVolume" class="rp-select" min="0" step="any"
+              placeholder="Kosong = komponen pangan CER &quot;belum tersedia&quot;">
             <div class="rp-aksi">
               <button type="button" class="btn btn-sm" id="rpPilihAsal"><i class="bi bi-crosshair"></i> Pilih titik asal di peta</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="rpExport" title="Export rute, ruas, CER & pembanding (xlsx)" disabled><i class="bi bi-file-earmark-spreadsheet"></i></button>
               <button type="button" class="btn btn-ghost btn-sm" id="rpHapus" title="Hapus rute"><i class="bi bi-trash"></i></button>
             </div>
             <label class="rp-cek"><input type="checkbox" id="rpTampilSimpul"> Tampilkan simpul rantai pasok</label>

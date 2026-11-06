@@ -58,39 +58,41 @@ _BUKAN_JALAN = re.compile(r"SUNGAI|RIVER|\bREL\b|KERETA|BATAS|PANTAI|KONTUR|CONT
 # ---------------------------------------------------------------------------
 TEMPLAT = {
     "padi": {
-        "label": "Padi", "asal": "Sawah / sentra padi",
+        "label": "Padi", "harga_rp_per_kg": 7500, "asal": "Sawah / sentra padi",
         "tahap": [
             {"label": "Penggilingan padi", "jenis": ["penggilingan_padi"], "k": 2, "maks_jam": 3},
             {"label": "Gudang pangan (Bulog)", "jenis": ["gudang_pangan"], "k": 1, "maks_jam": 5},
             {"label": "Pasar", "jenis": ["pasar"], "k": 2, "maks_jam": 3},
         ]},
     "perikanan": {
-        "label": "Perikanan", "asal": "Sentra / kampung nelayan",
+        "label": "Perikanan", "harga_rp_per_kg": 29189, "asal": "Sentra / kampung nelayan",
         "tahap": [
             {"label": "TPI / pelabuhan perikanan", "jenis": ["tpi"], "k": 1, "maks_jam": 3},
             {"label": "Cold storage", "jenis": ["cold_storage"], "k": 1, "maks_jam": 3},
             {"label": "Pasar / pelabuhan (kapal)", "jenis": ["pasar", "pelabuhan"], "k": 2, "maks_jam": 4},
         ]},
     "kelapa_sawit": {
-        "label": "Kelapa sawit", "asal": "Kebun sawit",
+        "label": "Kelapa sawit", "harga_rp_per_kg": 2359, "asal": "Kebun sawit",
         "tahap": [
             {"label": "Pabrik kelapa sawit (TBS <= 24 jam)", "jenis": ["pks"], "k": 2, "maks_jam": 4},
             {"label": "Pelabuhan (CPO)", "jenis": ["pelabuhan"], "k": 1, "maks_jam": 10},
         ]},
     "jagung": {
-        "label": "Jagung", "asal": "Sentra jagung",
+        "label": "Jagung", "harga_rp_per_kg": 6069, "asal": "Sentra jagung",
         "tahap": [
             {"label": "Pengering", "jenis": ["pengering"], "k": 1, "maks_jam": 3},
             {"label": "Pabrik pakan", "jenis": ["pabrik_pakan"], "k": 1, "maks_jam": 6},
             {"label": "Pasar", "jenis": ["pasar"], "k": 2, "maks_jam": 3},
         ]},
     "bawang_merah": {
-        "label": "Bawang merah", "asal": "Sentra bawang merah",
+        "label": "Bawang merah", "harga_rp_per_kg": 35142, "asal": "Sentra bawang merah",
         "tahap": [
             {"label": "Gudang dingin (cold storage)", "jenis": ["cold_storage"], "k": 1, "maks_jam": 4},
             {"label": "Pasar induk", "jenis": ["pasar"], "k": 2, "maks_jam": 4},
         ]},
 }
+
+# harga_rp_per_kg: sheet "price" VfM-koridor-kirim bappenas.xlsx (harga tingkat petani, sama dgn CER AWP-1).
 
 # JENIS_PROD (PETA KORIDOR / VfM "Jenis Produksi") -> kunci TEMPLAT
 _KOMODITAS_DARI_PROD = [
@@ -156,6 +158,28 @@ def _kondisi_ada(bucket, layer, attrs):
     if attrs.get("Kondisi Baik (km)") is not None:
         return True
     return any(attrs.get(k) is not None for k in ("KON_BAIK", "KON_SDG", "KON_RGN", "KON_RUSAK"))
+
+
+def _f(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _kondisi_km(layer, attrs):
+    """(baik, sedang, rusak ringan, rusak berat) km, atau None. Tiga skema sumber:
+    PETA KORIDOR (SITIA), Jalan Nasional (IRI Juli 2026), jalan kab RBI/IRMS (KON_*)."""
+    if layer == "PETA KORIDOR":
+        v = [_f(attrs.get(k)) for k in ("BAIK", "SEDANG", "RUSAK_RING", "RUSAK_BERA")]
+    elif attrs.get("Kondisi Baik (km)") is not None:
+        v = [_f(attrs.get(f"Kondisi {k} (km)")) for k in ("Baik", "Sedang", "Rusak ringan", "Rusak berat")]
+    else:
+        v = [_f(attrs.get(k)) for k in ("KON_BAIK", "KON_SDG", "KON_RGN", "KON_RUSAK")]
+    if all(x is None for x in v):
+        return None
+    v = [max(x or 0.0, 0.0) for x in v]
+    return tuple(v) if sum(v) > 0 else None
 
 
 def _versi_data(cur, provinsi):
@@ -248,6 +272,12 @@ def bangun_graf(provinsi):
             "status": a.get("STATUS_JAL") if sitia else None,
             "jenis_prod": a.get("JENIS_PROD") if sitia else None,
             "kabupaten": a.get("KABUPATEN_") if sitia else None,
+            "kondisi_km": _kondisi_km(r["layer"], a),
+            "pfa": (sum(_f(a.get(k)) or 0 for k in ("FASLILITAS", "FASLILIT_2", "FASLILIT_3", "FASLILIT_4"))
+                    if sitia else None),
+            "biaya_pemda_m": _f(a.get("BIAYA_RP_M")) if sitia else None,
+            "sampel": ([[round(x, 5), round(y, 5)] for ln in lines for x, y in list(ln.coords)[::max(1, len(ln.coords) // 6)]]
+                       if sitia else None),
         })
         if sitia:
             koridor_geom.append(g); koridor_idx.append(fi)
@@ -351,6 +381,18 @@ def bangun_graf(provinsi):
                 if esitia[e] == -1:
                     esitia[e] = koridor_idx[t_i]
 
+    # panjang per fitur (dari tepi asli, sebelum sambungan) + komponen CER per ruas berkondisi
+    panjang = defaultdict(float)
+    for e, f in enumerate(efit):
+        if f >= 0 and fitur[f]["map_layer_id"] is not None:
+            panjang[f] += elen[e] / 1000
+    for f, info in enumerate(fitur):
+        info["panjang_km"] = round(panjang.get(f, 0.0), 3)
+        info["cer"] = _komponen_ruas(info["kondisi_km"])
+    cer_maks = {k: max((i["cer"][k] for i in fitur if i["cer"] and i["cer"].get(k) is not None), default=0.0)
+                for k in ("d_bok", "d_wt_per_km", "d_grk", "biaya_per_km")}
+    cer_maks["pfa"] = max((i["pfa"] or 0 for i in fitur if i["sitia"]), default=0.0)
+
     # waktu tempuh per tepi (jam)
     ejam = []
     for e, f in enumerate(efit):
@@ -372,7 +414,7 @@ def bangun_graf(provinsi):
     return {
         "provinsi": provinsi, "nx": nx_, "ny": ny_, "adj": [[(v, e) for v, e in a] for a in adj],
         "eu": eu, "ev": ev, "elen": elen, "efit": efit, "ejam": ejam, "esitia": esitia,
-        "fitur": fitur, "komp": komp, "utama": utama, "idx_snap": idx_snap, "simpul": simpul_out,
+        "fitur": fitur, "cer_maks": cer_maks, "komp": komp, "utama": utama, "idx_snap": idx_snap, "simpul": simpul_out,
         "statistik": {
             "fitur_jalan": len(fitur), "fitur_koridor_sitia": len(koridor_idx), "node": N, "tepi": len(eu),
             "sambung_silang": n_silang, "sambung_ujung": n_ujung, "komponen_awal": n_komponen_awal,
@@ -396,6 +438,155 @@ def graf(provinsi):
         g["_tree"] = STRtree([Point(g["nx"][i], g["ny"][i]) for i in g["idx_snap"]])
         _proses.clear(); _proses.update({"kunci": kunci, "g": g})
     return _proses["g"]
+
+
+# ---------------------------------------------------------------------------
+# CER per ruas (usulan perbaikan, eksperimental). Deck 20261104 p.10 & 20261105 #7:
+# ranking di level ruas berbasis kondisi; biaya & manfaat pada basis yang sama
+# (per km); skala log terhadap maksimum (bukan pembagi maks linear); komponen
+# tanpa data = "belum tersedia" dan bobotnya dinormalkan ulang (bukan 0).
+# Rumus komponen BOK/WT/GRK/biaya standar = cer_awp1.hitung_komponen (metode AWP-1).
+# ---------------------------------------------------------------------------
+def _komponen_ruas(kondisi):
+    if not kondisi:
+        return None
+    import cer_awp1
+    b, s_, rr, rb = kondisi
+    k = cer_awp1.hitung_komponen({"b_km": b, "s_km": s_, "rr_km": rr, "rb_km": rb}, {})
+    tot = k["total_km"]
+    return {
+        "total_km": tot, "persen_mantap": round(100 * (b + s_) / tot, 1) if tot else None,
+        "biaya_std_m": k["biaya_std_m"], "biaya_per_km": k["biaya_std_m"] / tot if tot else None,
+        "d_bok": k["d_bok"], "d_wt_per_km": (k["d_wt"] / tot) if tot else None, "d_grk": k["d_grk"],
+        "perlu_penanganan": (s_ + rr + rb) > 0,
+    }
+
+
+def _skor_log(v, m):
+    if not v or v <= 0 or not m or m <= 0:
+        return 0.0
+    return 10 * math.log1p(v) / math.log1p(m)
+
+
+def _hpp_maks_nasional():
+    """Nilai produksi koridor terbesar nasional (CER AWP-1) sbg patokan skala log komponen pangan."""
+    try:
+        with db_cursor() as cur:
+            cur.execute("SELECT MAX(hpp_rp) AS m FROM cer_awp1_koridor")
+            r = cur.fetchone()
+            return float(r["m"]) if r and r["m"] else None
+    except Exception:  # noqa: BLE001 - tabel CER belum ada: komponen pangan tidak bisa dinormalkan
+        return None
+
+
+def _cer_koridor_lama(id_koridor_list):
+    ids = sorted({int(float(i)) for i in id_koridor_list if i not in (None, "")})
+    if not ids:
+        return {}
+    try:
+        with db_cursor() as cur:
+            cur.execute("""SELECT id_koridor, cer_score, peringkat_cer, tot_score, panjang_km, biaya_std_m,
+                                  status_pengajuan, komoditas, (SELECT COUNT(*) FROM cer_awp1_koridor) AS n
+                           FROM cer_awp1_koridor WHERE id_koridor = ANY(%s)""", (ids,))
+            return {str(r["id_koridor"]): r for r in cur.fetchall()}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _cer_ruas(g, ruas_out, harga, hpp_maks):
+    m = g["cer_maks"]
+    bobot = cer_bobot()
+    for r in ruas_out:
+        f = g["fitur"][r["_fk"]]
+        c = f["cer"]
+        if not c:
+            r["cer"] = {"status": "kondisi_tidak_tersedia"}
+            continue
+        nilai_rp = r["_vol_ton"] * harga * 1000 if r["_vol_ton"] is not None else None
+        skor = {
+            "bok": _skor_log(c["d_bok"], m["d_bok"]),
+            "wt": _skor_log((c["d_wt_per_km"] or 0) * 3600, m["d_wt_per_km"] * 3600),   # detik/km
+            "grk": _skor_log(c["d_grk"], m["d_grk"]),
+            # 0 di sumber tidak bisa dibedakan dari "belum diisi" (deck #4) -> hanya dipakai bila > 0
+            "pfa": _skor_log(f["pfa"], m["pfa"]) if (f["sitia"] and f["pfa"]) else None,
+            "hpp": _skor_log(nilai_rp, hpp_maks) if (nilai_rp is not None and hpp_maks) else None,
+            "acc": None,
+        }
+        ada = {k: v for k, v in skor.items() if v is not None}
+        w = sum(bobot[k] for k in ada)
+        manfaat = sum(bobot[k] * v for k, v in ada.items()) / w if w else 0.0
+        s_biaya = _skor_log(c["biaya_per_km"] * 1000, m["biaya_per_km"] * 1000)              # Rp juta/km
+        out = {
+            "status": "ok" if c["perlu_penanganan"] else "baik_tidak_perlu_penanganan",
+            "persen_mantap": c["persen_mantap"], "biaya_std_m": round(c["biaya_std_m"], 3),
+            "biaya_std_per_km_m": round(c["biaya_per_km"], 3), "biaya_pemda_m": f["biaya_pemda_m"],
+            "nilai_komoditas_melintas_rp": round(nilai_rp) if nilai_rp is not None else None,
+            "skor": {k: (round(v, 3) if v is not None else None) for k, v in skor.items()},
+            "bobot_tersedia": round(w, 2), "skor_manfaat": round(manfaat, 3), "skor_biaya": round(s_biaya, 3),
+            "cer_usulan": round(manfaat / s_biaya, 3) if (c["perlu_penanganan"] and s_biaya > 0) else None,
+        }
+        r["cer"] = out
+    peringkat = sorted((r for r in ruas_out if r.get("cer", {}).get("cer_usulan") is not None),
+                       key=lambda r: -r["cer"]["cer_usulan"])
+    for i, r in enumerate(peringkat, start=1):
+        r["cer"]["peringkat_dalam_rute"] = i
+
+
+def cer_bobot():
+    import cer_awp1
+    return dict(cer_awp1.BOBOT_MANFAAT)
+
+
+def _pembanding_koridor(g, ruas_out, legs, radius_km=5.0):
+    fitur = g["fitur"]
+    per_kor = {}
+    for r in ruas_out:
+        if r["id_koridor"]:
+            k = per_kor.setdefault(str(r["id_koridor"]), {"km_dilalui": 0.0})
+            k["km_dilalui"] += r["km_dilalui"]
+    panjang_kor, info_kor, sampel_kor = defaultdict(float), {}, defaultdict(list)
+    for f in fitur:
+        if f["sitia"] and f["id_koridor"]:
+            kid = str(f["id_koridor"])
+            panjang_kor[kid] += f["panjang_km"]
+            info_kor.setdefault(kid, f)
+            sampel_kor[kid].extend(f["sampel"] or [])
+    lama = _cer_koridor_lama(list(per_kor) + list(info_kor))
+    def kunci_lama(kid):
+        return lama.get(str(int(float(kid)))) if kid else None
+    dilalui = []
+    for kid, k in sorted(per_kor.items(), key=lambda x: -x[1]["km_dilalui"]):
+        f, L, cl = info_kor.get(kid), panjang_kor.get(kid, 0.0), kunci_lama(kid)
+        dilalui.append({
+            "id_koridor": kid, "no_koridor": f and f["no_koridor"], "nama_koridor": f and f["nama_koridor"],
+            "jenis_produksi": f and f["jenis_prod"], "km_dilalui": round(k["km_dilalui"], 2),
+            "panjang_koridor_km": round(L, 2), "persen_dipakai": round(min(100.0, 100 * k["km_dilalui"] / L), 1) if L else None,
+            "cer_koridor_lama": round(cl["cer_score"], 3) if cl and cl["cer_score"] is not None else None,
+            "peringkat_cer_lama": f"{cl['peringkat_cer']} dari {cl['n']}" if cl and cl["peringkat_cer"] else None,
+        })
+    # koridor usulan di sekitar rute (<= radius) yang tidak dilalui
+    pts = [Point(x, y) for leg in legs for p in leg["potongan"] for x, y in p["coords"][::3]]
+    tidak = []
+    if pts:
+        tree = STRtree(pts)
+        for kid, f in info_kor.items():
+            if kid in per_kor:
+                continue
+            best = None
+            for x, y in sampel_kor[kid]:
+                j = tree.nearest(Point(x, y))
+                d = _jarak_m(x, y, pts[j].x, pts[j].y)
+                best = d if best is None or d < best else best
+            if best is not None and best <= radius_km * 1000:
+                cl = kunci_lama(kid)
+                tidak.append({
+                    "id_koridor": kid, "no_koridor": f["no_koridor"], "nama_koridor": f["nama_koridor"],
+                    "jenis_produksi": f["jenis_prod"], "jarak_ke_rute_km": round(best / 1000, 2),
+                    "panjang_koridor_km": round(panjang_kor.get(kid, 0.0), 2),
+                    "cer_koridor_lama": round(cl["cer_score"], 3) if cl and cl["cer_score"] is not None else None,
+                })
+        tidak.sort(key=lambda x: x["jarak_ke_rute_km"])
+    return {"dilalui": dilalui, "tidak_dilalui_sekitar": tidak, "radius_km": radius_km}
 
 
 # ---------------------------------------------------------------------------
@@ -461,12 +652,16 @@ def _ringkas_leg(g, tepi, akses_awal_m, akses_akhir_m, titik_awal, titik_akhir):
         b = [round(nx_[v], 6), round(ny_[v], 6)]
         if f < 0:
             kat = "tanpa_data"; per_kelas["tanpa_data"] += L
+            r = ruas.setdefault(-1, {"km": 0.0, "tepi": set()})   # penghubung tanpa data (bukan ruas)
+            r["km"] += L
+            r["tepi"].add(e)
         else:
             kat = "sitia" if esitia[e] >= 0 else "jalan_lain"
             per_kelas[fitur[f]["kelas"]] += L
             fk = esitia[e] if esitia[e] >= 0 else f
-            r = ruas.setdefault(fk, {"km": 0.0})
+            r = ruas.setdefault(fk, {"km": 0.0, "tepi": set()})
             r["km"] += L
+            r["tepi"].add(e)
         km[kat] += L
         tambah_pot(kat, a, b)
     if tepi and akses_akhir_m > SNAP_TANPA_DATA_M:
@@ -476,7 +671,9 @@ def _ringkas_leg(g, tepi, akses_awal_m, akses_akhir_m, titik_awal, titik_akhir):
     return km, dict(per_kelas), ruas, potongan
 
 
-def rute(provinsi, komoditas, lon, lat):
+def rute(provinsi, komoditas, lon, lat, volume_ton=None):
+    """volume_ton: produksi di titik asal (ton/th), opsional. Dibagi rata ke cabang tiap tahap
+    dan dipakai komponen pangan CER per ruas; tanpa volume, komponen pangan "belum tersedia"."""
     if provinsi not in PROVINSI_PILOT:
         raise ValueError(f"provinsi belum didukung (pilot: {', '.join(PROVINSI_PILOT)})")
     if komoditas not in TEMPLAT:
@@ -489,7 +686,8 @@ def rute(provinsi, komoditas, lon, lat):
     titik_asal = [round(lon, 6), round(lat, 6)]
 
     # sumber aktif: (node, label, indeks_leg_induk, titik asli)
-    aktif = [{"node": n_asal, "akses_m": akses_asal, "titik": titik_asal, "label": tpl["asal"], "leg": None}]
+    vol0 = float(volume_ton) if volume_ton not in (None, "") and float(volume_ton) > 0 else None
+    aktif = [{"node": n_asal, "akses_m": akses_asal, "titik": titik_asal, "label": tpl["asal"], "leg": None, "vol": vol0}]
     tahap_out, legs = [], []
     for ti, th in enumerate(tpl["tahap"], start=1):
         cand = defaultdict(list)
@@ -508,6 +706,7 @@ def rute(provinsi, komoditas, lon, lat):
         baru = []
         for src in aktif:
             hasil, prev = _dijkstra_k(g, src["node"], cand, th["k"], th["maks_jam"])
+            vol_leg = (src["vol"] / len(hasil)) if (src["vol"] is not None and hasil) else None
             for node_t, jam in hasil:
                 s = simpul[cand[node_t][0]]
                 tepi = _jalur(prev, src["node"], node_t) if node_t != src["node"] else []
@@ -519,12 +718,17 @@ def rute(provinsi, komoditas, lon, lat):
                        "jam_model": round(jam + (src["akses_m"] + (s["snap_m"] or 0)) / 1000 / KECEPATAN_KMJ["tanpa_data"], 2),
                        "km": round(sum(km.values()), 2), "km_kategori": {k: round(v, 2) for k, v in km.items()},
                        "km_kelas": {k: round(v, 2) for k, v in per_kelas.items()},
+                       "volume_ton": round(vol_leg, 2) if vol_leg is not None else None,
                        "ruas": ruas, "potongan": pot}
                 legs.append(leg)
                 # cabang yang bertemu di simpul yang sama tidak digandakan ke tahap berikutnya
-                if all(b["node"] != node_t for b in baru):
+                ada = next((b for b in baru if b["node"] == node_t), None)
+                if ada:
+                    if vol_leg is not None:
+                        ada["vol"] = (ada["vol"] or 0) + vol_leg
+                else:
                     baru.append({"node": node_t, "akses_m": s["snap_m"] or 0, "titik": titik_t, "label": leg["ke"],
-                                 "leg": leg["id"]})
+                                 "leg": leg["id"], "vol": vol_leg})
                     info["tujuan"].append(leg["ke"])
         if not baru:
             info["status"] = "tidak_terjangkau"
@@ -541,9 +745,14 @@ def rute(provinsi, komoditas, lon, lat):
     agg = {}
     for leg in legs:
         for fk, r in leg.pop("ruas").items():
-            a = agg.setdefault(fk, {"km": 0.0, "leg": set()})
-            a["km"] += r["km"]; a["leg"].add(leg["id"])
+            a = agg.setdefault(fk, {"tepi": set(), "leg": set(), "vol": None})
+            a["tepi"] |= r["tepi"]; a["leg"].add(leg["id"])
+            if leg["volume_ton"] is not None:
+                a["vol"] = (a["vol"] or 0) + leg["volume_ton"]
     ruas_out = []
+    for a in agg.values():
+        a["km"] = sum(g["elen"][e] for e in a["tepi"]) / 1000   # km unik (cabang yg berbagi ruas tidak dobel)
+    penghubung = agg.pop(-1, None)
     for fk, a in sorted(agg.items(), key=lambda x: -x[1]["km"]):
         f = fitur[fk]
         ruas_out.append({
@@ -551,20 +760,55 @@ def rute(provinsi, komoditas, lon, lat):
             "nama": f["nama"], "layer": f["layer"], "id_ruas": f["id_ruas"], "id_koridor": f["id_koridor"],
             "no_koridor": f["no_koridor"], "nama_koridor": f["nama_koridor"], "status_sitia": f["status"],
             "jenis_produksi_sitia": f["jenis_prod"], "kondisi_tersedia": bool(f["kondisi"]),
-            "map_layer_id": f["map_layer_id"], "km_dilalui": round(a["km"], 2), "leg": sorted(a["leg"]),
+            "map_layer_id": f["map_layer_id"], "km_dilalui": round(a["km"], 2), "jumlah_leg": len(a["leg"]),
+            "leg": sorted(a["leg"]),
+            "volume_melintas_ton": round(a["vol"], 2) if a["vol"] is not None else None,
+            "_fk": fk, "_vol_ton": a["vol"],
         })
-    total = {"sitia": 0.0, "jalan_lain": 0.0, "tanpa_data": 0.0}
+    hpp_maks = _hpp_maks_nasional()
+    _cer_ruas(g, ruas_out, tpl["harga_rp_per_kg"], hpp_maks)
+    pembanding = _pembanding_koridor(g, ruas_out, legs)
+    for r in ruas_out:
+        r.pop("_fk"); r.pop("_vol_ton")
+    # km unik: ruas dari tepi unik; tanpa data = penghubung unik + akses titik->jalan (unik per titik)
+    total = {"sitia": sum(r["km_dilalui"] for r in ruas_out if r["kategori"] == "sitia"),
+             "jalan_lain": sum(r["km_dilalui"] for r in ruas_out if r["kategori"] == "jalan_lain"),
+             "tanpa_data": penghubung["km"] if penghubung else 0.0}
+    akses = {}
     for leg in legs:
-        for k, v in leg["km_kategori"].items():
-            total[k] += v
+        for p in leg["potongan"]:
+            if p["kategori"] == "tanpa_data" and len(p["coords"]) == 2:
+                a, b = p["coords"]
+                d = _jarak_m(a[0], a[1], b[0], b[1]) / 1000
+                if d * 1000 > SNAP_TANPA_DATA_M:
+                    akses[tuple(sorted((tuple(a), tuple(b))))] = d
+    total["tanpa_data"] += sum(akses.values())
     tot_km = sum(total.values())
     km_kondisi = sum(r["km_dilalui"] for r in ruas_out if r["kondisi_tersedia"])
     return {
         "provinsi": provinsi, "komoditas": komoditas, "komoditas_label": tpl["label"],
         "asal": {"titik": titik_asal, "akses_ke_jalan_m": round(akses_asal), "label": tpl["asal"]},
-        "tahap": tahap_out, "leg": legs, "ruas": ruas_out,
+        "tahap": tahap_out, "leg": legs, "ruas": ruas_out, "pembanding": pembanding,
+        "volume_asal_ton": vol0, "harga_rp_per_kg": tpl["harga_rp_per_kg"],
+        "cer_metode": {
+            "bobot": cer_bobot(), "patokan_pangan_hpp_maks_nasional_rp": hpp_maks,
+            "patokan_lain": "maksimum ruas berkondisi di graf provinsi ini",
+            "catatan": [
+                "CER usulan per ruas (eksperimental), bukan CER AWP-1 resmi: skor manfaat (0-10) / skor biaya per km (0-10).",
+                "Skala log: 10 x ln(1+nilai) / ln(1+maks), satuan: BOK Rp/kend-km, waktu tempuh detik/km, emisi g/km, "
+                "biaya Rp juta/km, pangan Rp/th. Semuanya per km dari kondisi ruas, kecuali pangan.",
+                "Pangan = volume asal x harga yang benar-benar melintasi ruas (dibagi rata per cabang). Nilainya sama "
+                "untuk ruas dalam satu cabang, jadi membedakan antar rute; peringkat dalam rute ditentukan kondisi & biaya.",
+                "Kecelakaan (ACC) belum tersedia di level ruas; fasilitas publik hanya untuk ruas SITIA yang terisi > 0 "
+                "(0 di sumber tidak bisa dibedakan dari belum diisi). "
+                "Bobot komponen yang tidak tersedia dinormalkan ulang.",
+                "Ruas 100% baik tidak diberi CER (tidak ada yang ditangani). Diskonto 10%/10 th tidak diterapkan "
+                "karena skor berupa indeks, bukan rupiah.",
+            ],
+        },
         "ringkasan": {
-            "km_total": round(tot_km, 2), "km_kategori": {k: round(v, 2) for k, v in total.items()},
+            "km_total": round(tot_km, 2), "km_total_per_leg": round(sum(l["km"] for l in legs), 2),
+            "km_kategori": {k: round(v, 2) for k, v in total.items()},
             "persen_kategori": {k: (round(100 * v / tot_km, 1) if tot_km else None) for k, v in total.items()},
             "km_berdata_kondisi": round(km_kondisi, 2),
             "jumlah_ruas_sitia": sum(1 for r in ruas_out if r["kategori"] == "sitia"),
@@ -584,3 +828,102 @@ def rute(provinsi, komoditas, lon, lat):
 def daftar_simpul(provinsi):
     g = graf(provinsi)
     return g["simpul"]
+
+
+# ---------------------------------------------------------------------------
+# Export xlsx (satu rute): Ringkasan, Tahap & Leg, Ruas + CER, Pembanding, Metode
+# ---------------------------------------------------------------------------
+_KATEGORI_LABEL = {"sitia": "Koridor SITIA", "jalan_lain": "Jalan lain (luar SITIA)", "tanpa_data": "Tanpa data jalan"}
+_STATUS_CER = {"ok": "Dihitung", "baik_tidak_perlu_penanganan": "Baik, tidak perlu penanganan",
+               "kondisi_tidak_tersedia": "Kondisi tidak tersedia"}
+
+
+def tulis_xlsx(h):
+    import io
+    import openpyxl
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    wb = openpyxl.Workbook()
+    tebal, isi_hdr = Font(bold=True), PatternFill("solid", fgColor="E8EEF6")
+
+    def lembar(ws, header, rows, lebar=None):
+        ws.append(header)
+        for c in ws[1]:
+            c.font, c.fill = tebal, isi_hdr
+            c.alignment = Alignment(wrap_text=True, vertical="top")
+        for r in rows:
+            ws.append(r)
+        ws.freeze_panes = "A2"
+        for i, w in enumerate(lebar or [], start=1):
+            ws.column_dimensions[openpyxl.utils.get_column_letter(i)].width = w
+
+    rk = h["ringkasan"]
+    ws = wb.active
+    ws.title = "Ringkasan"
+    baris = [
+        ("Provinsi", h["provinsi"]), ("Komoditas", h["komoditas_label"]),
+        ("Titik asal (lon, lat)", ", ".join(str(x) for x in h["asal"]["titik"])),
+        ("Jenis produksi ruas asal", h.get("jenis_prod_asal")),
+        ("Volume di asal (ton/th)", h["volume_asal_ton"]), ("Harga (Rp/kg)", h["harga_rp_per_kg"]),
+        ("Total km unik", rk["km_total"]), ("Total km per leg (cabang dijumlah)", rk["km_total_per_leg"]),
+    ] + [(f"km {_KATEGORI_LABEL[k]}", rk["km_kategori"][k]) for k in _KATEGORI_LABEL] \
+      + [(f"% {_KATEGORI_LABEL[k]}", rk["persen_kategori"][k]) for k in _KATEGORI_LABEL] \
+      + [("km berdata kondisi", rk["km_berdata_kondisi"]), ("Jumlah ruas SITIA", rk["jumlah_ruas_sitia"]),
+         ("Koridor SITIA dilalui", ", ".join(rk["koridor_sitia_dilalui"]))]
+    lembar(ws, ["Butir", "Nilai"], baris, [42, 60])
+
+    ws = wb.create_sheet("Tahap & Leg")
+    rows = []
+    for t in h["tahap"]:
+        rows.append([f"Tahap {t['no']}", t["label"], t["status"], t["simpul_di_provinsi"],
+                     "; ".join(t["tujuan"]) or t.get("catatan"), None, None, None, None, None, None])
+    for l in h["leg"]:
+        rows.append([f"Leg {l['id']}", f"Tahap {l['tahap']}", l["dari"], l["ke"], l["ke_sumber"], l["km"], l["jam_model"],
+                     l["km_kategori"]["sitia"], l["km_kategori"]["jalan_lain"], l["km_kategori"]["tanpa_data"],
+                     l["volume_ton"]])
+    lembar(ws, ["Baris", "Tahap / label", "Dari / status", "Ke / jumlah simpul", "Sumber simpul / tujuan", "km",
+                "Jam (model)", "km SITIA", "km jalan lain", "km tanpa data", "Volume (ton/th)"], rows,
+           [10, 26, 30, 30, 36, 9, 10, 10, 12, 12, 13])
+
+    ws = wb.create_sheet("Ruas + CER")
+    rows = []
+    for r in h["ruas"]:
+        c = r.get("cer") or {}
+        sk = c.get("skor") or {}
+        rows.append([c.get("peringkat_dalam_rute"), _KATEGORI_LABEL[r["kategori"]], r["kelas"], r["nama"], r["layer"],
+                     r["id_ruas"], r["no_koridor"], r["nama_koridor"], r["km_dilalui"], r["jumlah_leg"],
+                     r["volume_melintas_ton"], _STATUS_CER.get(c.get("status"), c.get("status")), c.get("persen_mantap"),
+                     c.get("biaya_std_m"), c.get("biaya_std_per_km_m"), c.get("biaya_pemda_m"),
+                     c.get("nilai_komoditas_melintas_rp"), sk.get("hpp"), sk.get("bok"), sk.get("pfa"), sk.get("wt"),
+                     sk.get("acc"), sk.get("grk"), c.get("bobot_tersedia"), c.get("skor_manfaat"), c.get("skor_biaya"),
+                     c.get("cer_usulan")])
+    lembar(ws, ["Peringkat CER usulan (dalam rute)", "Kategori", "Kelas jalan", "Nama ruas", "Layer", "ID ruas",
+                "No. koridor SITIA", "Nama koridor", "km dilalui (unik)", "Jumlah leg", "Volume melintas (ton/th)",
+                "Status CER", "% mantap", "Biaya standar (Rp M)", "Biaya standar per km (Rp M)", "Biaya Pemda SITIA (Rp M)",
+                "Nilai komoditas melintas (Rp/th)", "Skor pangan", "Skor BOK", "Skor fasilitas", "Skor waktu tempuh",
+                "Skor kecelakaan", "Skor emisi", "Bobot tersedia", "Skor manfaat (0-10)", "Skor biaya (0-10)",
+                "CER usulan"], rows, [11, 18, 18, 36, 26, 14, 14, 36, 10, 8, 12, 22, 9, 12, 12, 12, 16] + [10] * 10)
+
+    ws = wb.create_sheet("Pembanding Koridor")
+    p = h["pembanding"]
+    rows = [["Dilalui", d["no_koridor"], d["id_koridor"], d["nama_koridor"], d["jenis_produksi"], d["km_dilalui"],
+             d["panjang_koridor_km"], d["persen_dipakai"], None, d["cer_koridor_lama"], d["peringkat_cer_lama"]]
+            for d in p["dilalui"]]
+    rows += [[f"Tidak dilalui (≤ {p['radius_km']} km)", d["no_koridor"], d["id_koridor"], d["nama_koridor"],
+              d["jenis_produksi"], None, d["panjang_koridor_km"], None, d["jarak_ke_rute_km"], d["cer_koridor_lama"], None]
+             for d in p["tidak_dilalui_sekitar"]]
+    lembar(ws, ["Status", "No. koridor", "ID koridor", "Nama koridor", "Jenis produksi", "km dilalui",
+                "Panjang koridor (km, di graf)", "% koridor dipakai rute", "Jarak ke rute (km)",
+                "CER koridor (metode lama AWP-1)", "Peringkat CER lama"], rows, [20, 16, 10, 44, 18, 10, 14, 12, 12, 14, 16])
+
+    ws = wb.create_sheet("Metode")
+    rows = [[c] for c in h["catatan"] + h["cer_metode"]["catatan"]]
+    rows += [[f"Bobot {k}: {v}"] for k, v in h["cer_metode"]["bobot"].items()]
+    rows += [[f"Patokan pangan (HPP koridor maks nasional, Rp): {h['cer_metode']['patokan_pangan_hpp_maks_nasional_rp']}"],
+             [f"Patokan komponen lain: {h['cer_metode']['patokan_lain']}"],
+             ["Sumber: rantai_pasok.py; kajian & checklist di docs/VfM koridor/. Model eksperimental."]]
+    lembar(ws, ["Catatan metode"], rows, [140])
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()

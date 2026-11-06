@@ -1131,6 +1131,14 @@ slide #3). Feeds no score yet.
   `cer_awp1.hitung_komponen` per km, log scale, pangan = input volume × `price` sheet
   harga on the ruas actually crossed, missing components (ACC; PFA when 0) reweighted.
   Not the official AWP-1 CER. Export: `/api/rantai-pasok/rute/export/xlsx`.
+- Each ruas also carries the old AWP-1 formula applied as-is (`cer_lama`, linear max,
+  total cost, missing = 0) for comparison; an accident proxy (Blackspot + LRK ≤100 m,
+  national roads only); and condition km rescaled to geometry length when the source
+  total is off by >50% (Serdang Bedagai is in metres). Volume at origin is auto-filled
+  from the origin kecamatan for sawit/perikanan only (`SUMBER_VOLUME`).
+- `scripts/build_rekap_koridor_rantai_pasok.py` routes from every kecamatan per komoditas
+  → `rantai_pasok_rekap_koridor` (which SITIA corridors no supply chain uses), read by
+  `GET /api/rantai-pasok/rekap`. Rerun after reimporting simpul, roads or PETA KORIDOR.
 
 ## Multi-modal transport data (Darat/Laut/Udara)
 

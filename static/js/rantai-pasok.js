@@ -103,6 +103,7 @@ async function rpKlikPeta(lat, lng, feature) {
   if (jenisProd) params.set("jenis_prod", jenisProd);
   const vol = parseFloat(document.getElementById("rpVolume").value);
   if (vol > 0) params.set("volume_ton", vol);
+  params.set("volume_otomatis", document.getElementById("rpVolumeOtomatis").checked ? "true" : "false");
   rp.memuat = true;
   const hasilEl = document.getElementById("rpHasil");
   hasilEl.innerHTML = `<div class="datatable-loading"><i class="bi bi-hourglass-split"></i> Membentuk rute rantai pasok...`
@@ -199,7 +200,9 @@ function rpRender(data) {
   const cerSel = (r) => {
     const c = r.cer || {};
     if (c.status === "ok") {
-      return c.cer_usulan == null ? "—" : `<b>${rpFmt(c.cer_usulan, 2)}</b><div class="rp-sub">#${c.peringkat_dalam_rute}</div>`;
+      const usulan = c.cer_usulan == null ? "—" : `<b>${rpFmt(c.cer_usulan, 2)}</b> <span class="rp-sub">#${c.peringkat_dalam_rute}</span>`;
+      const lama = c.cer_lama == null ? "—" : `${rpFmt(c.cer_lama, 2)} <span class="rp-sub">#${c.peringkat_lama_dalam_rute}</span>`;
+      return `${usulan}<div class="rp-sub" title="CER metode lama AWP-1 diterapkan ke ruas">lama: ${lama}</div>`;
     }
     if (c.status === "baik_tidak_perlu_penanganan") return `<span class="rp-sub">baik</span>`;
     return `<span class="rp-sub" title="Kondisi B/S/RR/RB tidak tersedia">—</span>`;
@@ -224,7 +227,9 @@ function rpRender(data) {
     + `<div class="rp-sub">${escapeHtml(d.nama_koridor || "")}${d.jenis_produksi ? " · " + escapeHtml(d.jenis_produksi) : ""}</div></td>`
     + `<td class="num">${rpFmt(d.jarak_ke_rute_km)} km</td>`
     + `<td class="num">${d.cer_koridor_lama == null ? "—" : rpFmt(d.cer_koridor_lama, 2)}</td></tr>`).join("");
-  const asalInfo = data.jenis_prod_asal ? ` · dari ruas koridor (${escapeHtml(data.jenis_prod_asal)})` : "";
+  const ka = data.kecamatan_asal || {};
+  const asalInfo = (data.jenis_prod_asal ? ` · dari ruas koridor (${escapeHtml(data.jenis_prod_asal)})` : "")
+    + (ka.kecamatan ? `<div class="rp-sub">Asal: Kec. ${escapeHtml(ka.kecamatan)}, ${escapeHtml(ka.kabupaten || "")}</div>` : "");
   document.getElementById("rpHasil").innerHTML = `
     <div class="rp-judul">${escapeHtml(data.komoditas_label)}${asalInfo}</div>
     <div class="rp-ringkas">Total ${rpFmt(rk.km_total)} km jalan (unik) di ${data.leg.length} leg ·
@@ -235,10 +240,11 @@ function rpRender(data) {
     <ol class="rp-tahap">${tahap}</ol>
     <details class="rp-detail" open><summary>Ruas & CER per ruas (${data.ruas.length})</summary>
       <div class="rp-sub">CER usulan (eksperimental): skor manfaat ÷ skor biaya per km, skala log.
-        ${data.volume_asal_ton ? `Pangan: ${rpFmt(data.volume_asal_ton, 0)} ton/th × Rp${rpFmt(data.harga_rp_per_kg, 0)}/kg.`
-          : "Volume asal kosong: komponen pangan belum tersedia."}</div>
+        ${data.volume_asal_ton ? `Pangan: ${rpFmt(data.volume_asal_ton, 0)} ton/th × Rp${rpFmt(data.harga_rp_per_kg, 0)}/kg
+          <span title="${escapeHtml(data.volume_sumber || "")}">(${escapeHtml(data.volume_sumber || "")})</span>.`
+          : `Volume asal kosong: komponen pangan belum tersedia.${data.kecamatan_asal?.catatan ? " " + escapeHtml(data.kecamatan_asal.catatan) : ""}`}</div>
       <div class="rp-tabel-wrap"><table class="rp-tabel"><thead><tr><th></th><th>Ruas</th>
-        <th class="num">km</th><th class="num" title="CER usulan per ruas dan peringkat dalam rute">CER</th></tr></thead>
+        <th class="num">km</th><th class="num" title="CER usulan (tebal) dan CER metode lama per ruas, peringkat dalam rute">CER usulan / lama</th></tr></thead>
         <tbody>${ruas}</tbody></table></div>
       ${data.ruas.length > 40 ? `<div class="rp-sub">40 ruas pertama ditampilkan; lengkapnya di export xlsx.</div>` : ""}
     </details>
@@ -252,6 +258,43 @@ function rpRender(data) {
     </details>
     <details class="rp-detail"><summary>Catatan metode</summary>
       <ul class="rp-catatan">${data.catatan.concat(data.cer_metode.catatan).map((c) => `<li>${escapeHtml(c)}</li>`).join("")}</ul></details>`;
+}
+
+const RP_KOMODITAS_LABEL = () => Object.fromEntries(Object.entries(rp.templat?.templat || {}).map(([k, t]) => [k, t.label]));
+
+async function rpMuatRekap() {
+  const el = document.getElementById("rpRekap");
+  const kom = document.getElementById("rpKomoditas").value;
+  el.innerHTML = `<div class="rp-sub"><i class="bi bi-hourglass-split"></i> Memuat rekap...</div>`;
+  try {
+    const res = await fetch(`/api/rantai-pasok/rekap?${new URLSearchParams({ komoditas: kom, provinsi: RP_PROVINSI })}`);
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.detail || "Gagal memuat rekap");
+    const lbl = RP_KOMODITAS_LABEL();
+    const ringkas = d.per_komoditas.map((k) => `<tr><td>${escapeHtml(lbl[k.komoditas] || k.komoditas)}</td>`
+      + `<td class="num">${k.dilalui} / ${k.total}</td><td class="num">${k.asal}${k.bobot ? "" : " <span class=\"rp-sub\">tanpa bobot</span>"}</td></tr>`).join("");
+    const tidak = d.tidak_dilalui_rantai_pasok_mana_pun.map((k) => `<tr><td>${escapeHtml(k.no_koridor || k.id_koridor)}`
+      + `<div class="rp-sub">${escapeHtml(k.nama_koridor || "")}${k.jenis_produksi_koridor ? " · " + escapeHtml(k.jenis_produksi_koridor) : ""}</div></td>`
+      + `<td>${escapeHtml((k.kabupaten || "").replace(/^Kabupaten /, "Kab. "))}</td>`
+      + `<td class="num">${rpFmt(k.panjang_koridor_km)}</td></tr>`).join("");
+    const tdkKom = d.baris.filter((b) => b.status === "tidak dilalui");
+    const tdkKomRows = tdkKom.slice(0, 60).map((b) => `<tr><td>${escapeHtml(b.no_koridor || b.id_koridor)}`
+      + `<div class="rp-sub">${escapeHtml(b.nama_koridor || "")}${b.jenis_produksi_koridor ? " · " + escapeHtml(b.jenis_produksi_koridor) : ""}</div></td>`
+      + `<td class="num">${rpFmt(b.panjang_koridor_km)}</td></tr>`).join("");
+    el.innerHTML = `
+      <div class="rp-sub">Rute dari titik wakil tiap kecamatan (berbobot produksi bila datanya ada). Komoditas tanpa
+        simpul antara (mis. jagung) langsung ke pasar, jadi angka "dilalui" cenderung tinggi.</div>
+      <div class="rp-tabel-wrap"><table class="rp-tabel"><thead><tr><th>Komoditas</th><th class="num">Koridor dilalui</th>
+        <th class="num">Kec. asal</th></tr></thead><tbody>${ringkas}</tbody></table></div>
+      <div class="rp-judul">Tidak dilalui rantai pasok mana pun (${d.tidak_dilalui_rantai_pasok_mana_pun.length})</div>
+      <div class="rp-tabel-wrap"><table class="rp-tabel"><thead><tr><th>Koridor</th><th>Kab/Kota</th><th class="num">km</th></tr></thead>
+        <tbody>${tidak || `<tr><td colspan="3" class="rp-sub">Tidak ada</td></tr>`}</tbody></table></div>
+      ${kom ? `<div class="rp-judul">Tidak dilalui rantai ${escapeHtml(lbl[kom] || kom)} (${tdkKom.length})</div>
+        <div class="rp-tabel-wrap"><table class="rp-tabel"><thead><tr><th>Koridor</th><th class="num">km</th></tr></thead>
+        <tbody>${tdkKomRows}</tbody></table></div>` : ""}`;
+  } catch (err) {
+    el.innerHTML = `<div class="rp-galat">${escapeHtml(err.message)}</div>`;
+  }
 }
 
 async function rpToggleLayerBucket(cb, provinsi, kabupaten, layers) {
@@ -284,6 +327,10 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("rpKomoditas").addEventListener("change", rpRenderTemplat);
   document.getElementById("rpPilihAsal").addEventListener("click", rpTogglePilih);
   document.getElementById("rpHapus").addEventListener("click", rpBersihkan);
+  document.getElementById("rpRekapWrap").addEventListener("toggle", (e) => { if (e.target.open) rpMuatRekap(); });
+  document.getElementById("rpKomoditas").addEventListener("change", () => {
+    if (document.getElementById("rpRekapWrap").open) rpMuatRekap();
+  });
   document.getElementById("rpExport").addEventListener("click", () => {
     if (rp.params) window.location.href = `/api/rantai-pasok/rute/export/xlsx?${rp.params}`;
   });

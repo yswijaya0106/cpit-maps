@@ -332,6 +332,7 @@ def main():
             sub = [r for r in rows if r["jenis"] == k]
             if not sub:
                 continue
+            layer = f"{label} (rantai pasok)"   # unik: legenda dipetakan per nama layer (mis. "Pasar" sudah ada)
             nilai = []
             for r in sub:
                 attrs = {
@@ -343,7 +344,7 @@ def main():
                     "Atribusi": ATRIBUSI_OSM if r["sumber"] == "OpenStreetMap" else None,
                     "_warna": warna,
                 }
-                nilai.append((BUCKET, a.provinsi, label, Json({x: y for x, y in attrs.items() if y is not None}),
+                nilai.append((BUCKET, a.provinsi, layer, Json({x: y for x, y in attrs.items() if y is not None}),
                               r["lon"], r["lat"]))
             kol_w, val_w = (", wilayah_provinsi", ", %s") if ada_wilayah else ("", "")
             cur.executemany(
@@ -356,7 +357,7 @@ def main():
                    ON CONFLICT (provinsi, kabupaten, layer) DO UPDATE SET label=EXCLUDED.label,
                      feature_count=EXCLUDED.feature_count, size_mb=EXCLUDED.size_mb,
                      source_shp=EXCLUDED.source_shp, imported_at=now()""",
-                (BUCKET, a.provinsi, label, label, len(sub), round(len(sub) * 0.0005, 2),
+                (BUCKET, a.provinsi, layer, label, len(sub), round(len(sub) * 0.0005, 2),
                  "scripts/import_simpul_rantai_pasok.py"))
         print(f"Tertulis: tabel simpul_rantai_pasok + bucket '{BUCKET}' / {a.provinsi}")
 

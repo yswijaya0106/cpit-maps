@@ -220,7 +220,7 @@ _PATH_PENILAIAN = re.compile(
     r"usulan-inpres/(\d+/)?(ijd-score|npr|skor-prioritas-nasional|penilaian-bappenas|biaya-acuan)(/|$)"
     r"|(prioritas-nasional|pagu-provinsi|alokasi-2-lapis|laporan-daerah-prioritas|biaya-konstruksi/acuan|cer-awp1"
     r"|rantai-pasok)(/|$)"
-    r"|data/(penilaian_bappenas_ai|cer_awp1_koridor)(/|$)"
+    r"|data/(penilaian_bappenas_ai|cer_awp1_koridor|rantai_pasok_rekap_koridor)(/|$)"
     r")"
 )
 ROLE_TANPA_PENILAIAN = {"umum"}
@@ -931,6 +931,8 @@ DATA_TABLES = {
     "penanganan_ss_ka_tahap": "Rencana Penanganan Perlintasan Sebidang KA Bertahap (I/II/III)",
     "koridor_simpul_terdekat": "Peta Koridor — Jarak Terdekat ke Simpul Bandara & Pelabuhan",
     "cer_awp1_koridor": "Analisis Skoring Jalan AWP-1 — CER per Koridor (eksperimental)",
+    "simpul_rantai_pasok": "Simpul Rantai Pasok Komoditas (pilot Sumut, OSM + layer + instansi)",
+    "rantai_pasok_rekap_koridor": "Koridor Komoditas — Rekap Koridor SITIA Dilalui Rantai Pasok (eksperimental)",
     "iri_ruas_nasional": "IRI & Kemantapan Jalan Nasional per Ruas (Survei Juli 2026)",
     "subklaster_infrastruktur_terdekat": "Klaster/Subklaster Merauke — Infrastruktur Logistik & Pendukung Terdekat",
     "subklaster_analisis_transportasi": "Analisis Konektivitas Klaster/Subklaster Merauke (Bandara/Pelabuhan/Jalan Terdekat)",
@@ -1047,7 +1049,7 @@ def data_tables(request: Request):
     out = []
     # Tabel hasil penilaian disembunyikan dari menu utk role 'umum' (isinya juga
     # ditolak middleware, lihat _PATH_PENILAIAN).
-    tersembunyi = {"penilaian_bappenas_ai", "cer_awp1_koridor"} if getattr(request.state, "role", None) in ROLE_TANPA_PENILAIAN else set()
+    tersembunyi = {"penilaian_bappenas_ai", "cer_awp1_koridor", "rantai_pasok_rekap_koridor"} if getattr(request.state, "role", None) in ROLE_TANPA_PENILAIAN else set()
     with db_cursor() as cur:
         # Cek keberadaan tabel LEWAT information_schema (bukan try/except di
         # sekitar query yang bisa gagal) -- kalau satu query di tengah loop
@@ -3874,7 +3876,8 @@ def rantai_pasok_templat():
 
 @app.get("/api/rantai-pasok/rute")
 def rantai_pasok_rute(lon: float, lat: float, komoditas: str = "", jenis_prod: str = "",
-                      provinsi: str = "Sumatera Utara", volume_ton: Optional[float] = None):
+                      provinsi: str = "Sumatera Utara", volume_ton: Optional[float] = None,
+                      volume_otomatis: bool = True):
     """komoditas kosong -> disimpulkan dari jenis_prod (JENIS_PROD ruas PETA KORIDOR yang diklik)."""
     if not komoditas:
         komoditas = rantai_pasok.komoditas_dari_jenis_prod(jenis_prod) or ""
@@ -3886,17 +3889,44 @@ def rantai_pasok_rute(lon: float, lat: float, komoditas: str = "", jenis_prod: s
         if not cur.fetchone()["ada"]:
             raise HTTPException(503, "Tabel simpul_rantai_pasok belum ada: jalankan scripts/import_simpul_rantai_pasok.py")
     try:
-        hasil = rantai_pasok.rute(provinsi, komoditas, lon, lat, volume_ton=volume_ton)
+        hasil = rantai_pasok.rute(provinsi, komoditas, lon, lat, volume_ton=volume_ton, volume_otomatis=volume_otomatis)
         hasil["jenis_prod_asal"] = jenis_prod or None
         return jsonable_encoder(hasil)
     except ValueError as e:
         raise HTTPException(400, str(e))
 
 
+@app.get("/api/rantai-pasok/rekap")
+def rantai_pasok_rekap(komoditas: str = "", provinsi: str = "Sumatera Utara"):
+    """Baca hasil scripts/build_rekap_koridor_rantai_pasok.py (tidak menghitung ulang)."""
+    with db_cursor() as cur:
+        cur.execute("SELECT to_regclass('rantai_pasok_rekap_koridor') IS NOT NULL AS ada")
+        if not cur.fetchone()["ada"]:
+            raise HTTPException(503, "Rekap belum dihitung: jalankan scripts/build_rekap_koridor_rantai_pasok.py")
+        cur.execute("""SELECT komoditas, COUNT(*) FILTER (WHERE status='dilalui') AS dilalui, COUNT(*) AS total,
+                              MAX(asal_dihitung) AS asal, BOOL_OR(bobot_volume) AS bobot, MAX(dihitung_pada) AS waktu
+                       FROM rantai_pasok_rekap_koridor WHERE provinsi=%s GROUP BY 1 ORDER BY 1""", (provinsi,))
+        per_komoditas = cur.fetchall()
+        cur.execute("""SELECT id_koridor, MAX(no_koridor) AS no_koridor, MAX(nama_koridor) AS nama_koridor,
+                              MAX(kabupaten) AS kabupaten, MAX(jenis_produksi_koridor) AS jenis_produksi_koridor,
+                              MAX(panjang_koridor_km) AS panjang_koridor_km
+                       FROM rantai_pasok_rekap_koridor WHERE provinsi=%s
+                       GROUP BY id_koridor HAVING BOOL_AND(status='tidak dilalui') ORDER BY 2""", (provinsi,))
+        tidak_mana_pun = cur.fetchall()
+        baris = []
+        if komoditas:
+            cur.execute("""SELECT * FROM rantai_pasok_rekap_koridor WHERE provinsi=%s AND komoditas=%s
+                           ORDER BY status DESC, jumlah_kecamatan_asal DESC, no_koridor""", (provinsi, komoditas))
+            baris = cur.fetchall()
+    return jsonable_encoder({"provinsi": provinsi, "komoditas": komoditas or None, "per_komoditas": per_komoditas,
+                             "tidak_dilalui_rantai_pasok_mana_pun": tidak_mana_pun, "baris": baris})
+
+
 @app.get("/api/rantai-pasok/rute/export/xlsx")
 def rantai_pasok_rute_export(lon: float, lat: float, komoditas: str = "", jenis_prod: str = "",
-                             provinsi: str = "Sumatera Utara", volume_ton: Optional[float] = None):
-    hasil = rantai_pasok_rute(lon, lat, komoditas, jenis_prod, provinsi, volume_ton)
+                             provinsi: str = "Sumatera Utara", volume_ton: Optional[float] = None,
+                             volume_otomatis: bool = True):
+    hasil = rantai_pasok_rute(lon, lat, komoditas, jenis_prod, provinsi, volume_ton, volume_otomatis)
     isi = rantai_pasok.tulis_xlsx(hasil)
     fname = f"koridor_komoditas_{hasil['komoditas']}_{datetime.now():%Y%m%d%H%M%S}.xlsx"
     return StreamingResponse(

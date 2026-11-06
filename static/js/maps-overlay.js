@@ -1174,7 +1174,16 @@ const JALAN_KELAS_URUT = ["tol", "nasional", "provinsi", "kabkota", "desa"];
 // Angkutan Bersubsidi (import_angkutan_bersubsidi.py WARNA_STATUS/WARNA_TIER),
 // Pelabuhan RIPN (import_pelabuhan_ripn.py WARNA_HIERARKI/WARNA_KHUSUS).
 const ANGKUTAN_SUBSIDI_STATUS = [["#0072B2", "Terlayani angkutan bersubsidi"], ["#E69F00", "Tidak terlayani"]];
+// Simpul rantai pasok: warna HARUS sama dgn JENIS di scripts/import_simpul_rantai_pasok.py
+const SIMPUL_RANTAI_PASOK_WARNA = [
+  ["Pasar", "#be185d"], ["Penggilingan Padi", "#a16207"], ["Gudang Pangan (Bulog/SRG)", "#7c2d12"],
+  ["Pengering Jagung", "#ca8a04"], ["Pabrik Pakan", "#65a30d"], ["Pabrik Kelapa Sawit (PKS)", "#15803d"],
+  ["TPI / Pelabuhan Perikanan", "#0369a1"], ["Cold Storage", "#0891b2"], ["Pelabuhan Laut", "#1e3a8a"],
+];
+
 const LEGENDA_PER_LAYER = {
+  ...Object.fromEntries(SIMPUL_RANTAI_PASOK_WARNA.map(([l, w]) =>
+    [`${l} (rantai pasok)`, [[w, `${l} (OSM / layer / data instansi; indikatif)`]]])),
   "Angkutan Bersubsidi Penumpang 2026": ANGKUTAN_SUBSIDI_STATUS,
   "Angkutan Bersubsidi Barang 2026": ANGKUTAN_SUBSIDI_STATUS,
   "Kandidat Skema Tahun Jamak (MYC) 2026": [

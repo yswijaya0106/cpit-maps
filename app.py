@@ -119,6 +119,7 @@ async def _warm_ijd_bulk_cache_nasional():
                 ("profil urban & darat", urban_darat.get_sheets),
                 ("layer peta populer", _warm_map_layer_cache),
                 ("geometri peta Program IJD", _warm_program_geom),
+                ("graf jalan Koridor Komoditas", _warm_rantai_pasok),
             ):
                 mulai = time.time()
                 try:
@@ -130,6 +131,17 @@ async def _warm_ijd_bulk_cache_nasional():
             lepas_kunci_startup()
 
     loop.run_in_executor(None, _warm_semua)
+
+
+def _warm_rantai_pasok():
+    """Graf jalan Koridor Komoditas (rantai_pasok.py): bangun pertama ±20-30 dtk, muat dari cache
+    disk ±5 dtk per worker. Dilewati kalau tabel simpul belum ada."""
+    with db_cursor() as cur:
+        cur.execute("SELECT to_regclass('simpul_rantai_pasok') IS NOT NULL AS ada")
+        if not cur.fetchone()["ada"]:
+            return
+    for provinsi in rantai_pasok.PROVINSI_PILOT:
+        rantai_pasok.graf(provinsi)
 
 
 # APP_USERNAME/APP_PASSWORD (.env) TIDAK LAGI dipakai sbg kredensial aktif --

@@ -117,7 +117,8 @@ async function rpKlikPeta(lat, lng, feature) {
   rp.memuat = true;
   const hasilEl = document.getElementById("rpHasil");
   hasilEl.innerHTML = `<div class="datatable-loading"><i class="bi bi-hourglass-split"></i> Membentuk rute rantai pasok...`
-    + `<div class="datatable-loading-bar"><span></span></div></div>`;
+    + `<div class="datatable-loading-bar"><span></span></div>`
+    + `<div class="rp-sub">Biasanya &lt; 1 detik; permintaan pertama setelah server dinyalakan bisa 5–30 detik.</div></div>`;
   try {
     const res = await fetch(`/api/rantai-pasok/rute?${params}`);
     const data = await res.json();

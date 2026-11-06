@@ -671,12 +671,18 @@ def rute(provinsi, komoditas, lon, lat, volume_ton=None, volume_otomatis=True, r
     if komoditas not in TEMPLAT:
         raise ValueError(f"komoditas tidak dikenal ({', '.join(TEMPLAT)})")
     t0 = time.time()
-    g = graf(provinsi)
     tpl = TEMPLAT[komoditas]
-    siap, kosong = templat_siap({s["jenis"] for s in g["simpul"] if s["node"] is not None}, komoditas)
+    # cek kesiapan dari tabel simpul SEBELUM memuat graf (graf pertama kali bisa puluhan detik)
+    with db_cursor() as cur:
+        cur.execute("SELECT DISTINCT jenis FROM simpul_rantai_pasok WHERE provinsi=%s", (provinsi,))
+        jenis_ada = {r["jenis"] for r in cur.fetchall()}
+    siap, kosong = templat_siap(jenis_ada, komoditas)
     if not siap:
-        raise ValueError(f"Rantai pasok {tpl['label'].lower()} belum bisa dibentuk: simpul "
-                         f"{', '.join(kosong)} belum ada di data {provinsi}. Isi data simpul instansi dulu.")
+        lain = [TEMPLAT[k]["label"].lower() for k in TEMPLAT if k != komoditas and templat_siap(jenis_ada, k)[0]]
+        raise ValueError(f"Rantai pasok {tpl['label'].lower()} belum bisa dibentuk: simpul {', '.join(kosong)} "
+                         f"belum ada di data {provinsi}. Pilih komoditas lain di daftar ({', '.join(lain)}), "
+                         "lalu klik lagi titik/ruas ini.")
+    g = graf(provinsi)
     simpul = g["simpul"]
     n_asal, akses_asal = _snap(g, lon, lat)
     titik_asal = [round(lon, 6), round(lat, 6)]

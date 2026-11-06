@@ -1,0 +1,254 @@
+/* --- Koridor Komoditas: rute rantai pasok (eksperimental, pilot Sumut) --------
+   Pilih komoditas -> klik titik asal (atau ruas koridor) di peta -> backend
+   (/api/rantai-pasok/rute, logika di rantai_pasok.py) mencari simpul tiap tahap
+   (penggilingan, gudang, PKS, TPI, cold storage, pasar, pelabuhan) yang terdekat
+   menurut jaringan jalan. Rute diwarnai per kategori data:
+     sitia      = ruas koridor SITIA (punya kondisi & biaya -> CER per ruas)
+     jalan_lain = ada di data jalan tapi di luar koridor SITIA
+     tanpa_data = celah jaringan / akses titik, garis lurus
+   Klik peta ditangkap lewat state.mapTool = "rantai-pasok" (map-bootstrap.js dan
+   handler klik layer overlay di maps-overlay.js memanggil rpKlikPeta).
+   Kajian & checklist: docs/VfM koridor/. ------------------------------------- */
+
+const RP_WARNA = { sitia: "#c026d3", jalan_lain: "#2563eb", tanpa_data: "#64748b" };
+const RP_LABEL = { sitia: "Koridor SITIA", jalan_lain: "Jalan lain (luar SITIA)", tanpa_data: "Tanpa data jalan" };
+const RP_WARNA_TAHAP = ["#16a34a", "#f59e0b", "#7c3aed", "#0891b2", "#dc2626"];
+const RP_PROVINSI = "Sumatera Utara";
+
+const rp = { templat: null, overlays: [], hasil: null, memuat: false };
+
+function rpBersihkan() {
+  rp.overlays.forEach((o) => o.setMap(null));
+  rp.overlays = [];
+  rp.hasil = null;
+  document.getElementById("rpHasil").innerHTML = "";
+}
+
+async function rpBuka() {
+  document.getElementById("rpPanel").hidden = false;
+  if (!rp.templat) {
+    try {
+      const res = await fetch("/api/rantai-pasok/templat");
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Gagal memuat templat");
+      rp.templat = data;
+    } catch (err) {
+      document.getElementById("rpHasil").innerHTML = `<div class="rp-galat">${escapeHtml(err.message)}</div>`;
+      return;
+    }
+    const sel = document.getElementById("rpKomoditas");
+    sel.innerHTML = `<option value="">Otomatis dari ruas koridor yang diklik</option>`
+      + Object.entries(rp.templat.templat).map(([k, t]) => `<option value="${k}">${escapeHtml(t.label)}</option>`).join("");
+    sel.value = "padi";
+    rpRenderTemplat();
+  }
+}
+
+function rpTutup() {
+  document.getElementById("rpPanel").hidden = true;
+  if (state.mapTool === "rantai-pasok") setMapTool(null);
+}
+
+function rpRenderTemplat() {
+  const el = document.getElementById("rpTemplat");
+  const k = document.getElementById("rpKomoditas").value;
+  if (!k) {
+    el.innerHTML = `<i class="bi bi-info-circle"></i> Klik ruas koridor (layer PETA KORIDOR / Koridor AWP-1) di peta; `
+      + `komoditas diambil dari jenis produksi ruas tsb.`;
+    return;
+  }
+  const t = rp.templat.templat[k];
+  const jml = (rp.templat.simpul_per_provinsi || {})[RP_PROVINSI] || {};
+  const langkah = [`<span class="rp-langkah">${escapeHtml(t.asal)}</span>`].concat(t.tahap.map((th) => {
+    const n = th.jenis.reduce((a, j) => a + (jml[j] || 0), 0);
+    return `<span class="rp-langkah${n ? "" : " rp-kosong"}" title="${n} titik di data simpul ${RP_PROVINSI}">`
+      + `${escapeHtml(th.label)} <small>(${n})</small></span>`;
+  }));
+  el.innerHTML = langkah.join(`<i class="bi bi-arrow-right"></i>`)
+    + (rp.templat.simpul_tersedia ? "" : `<div class="rp-galat">Tabel simpul belum diimpor.</div>`);
+}
+
+function rpTogglePilih() {
+  if (state.mapTool === "rantai-pasok") {
+    setMapTool(null);
+  } else {
+    setMapTool("rantai-pasok");
+    setStatus("Klik titik asal komoditas di peta (atau ruas koridor)");
+  }
+  rpSyncTombol();
+}
+
+function rpSyncTombol() {
+  const aktif = state.mapTool === "rantai-pasok";
+  const b = document.getElementById("rpPilihAsal");
+  b.classList.toggle("active", aktif);
+  b.innerHTML = aktif ? `<i class="bi bi-x-circle"></i> Batal pilih titik` : `<i class="bi bi-crosshair"></i> Pilih titik asal di peta`;
+}
+
+async function rpKlikPeta(lat, lng, feature) {
+  if (rp.memuat) return;
+  let komoditas = document.getElementById("rpKomoditas").value;
+  let jenisProd = "";
+  if (feature) {
+    jenisProd = feature.getProperty("JENIS_PROD") || feature.getProperty("Komoditas") || "";
+  }
+  if (!komoditas && !jenisProd) {
+    toast("Pilih komoditas, atau klik ruas koridor yang punya jenis produksi", true);
+    return;
+  }
+  const params = new URLSearchParams({ lon: lng, lat, provinsi: RP_PROVINSI });
+  if (komoditas) params.set("komoditas", komoditas);
+  if (jenisProd) params.set("jenis_prod", jenisProd);
+  rp.memuat = true;
+  const hasilEl = document.getElementById("rpHasil");
+  hasilEl.innerHTML = `<div class="datatable-loading"><i class="bi bi-hourglass-split"></i> Membentuk rute rantai pasok...`
+    + `<div class="datatable-loading-bar"><span></span></div></div>`;
+  try {
+    const res = await fetch(`/api/rantai-pasok/rute?${params}`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Gagal membentuk rute");
+    rpBersihkan();
+    rp.hasil = data;
+    rpGambar(data);
+    rpRender(data);
+  } catch (err) {
+    hasilEl.innerHTML = `<div class="rp-galat">${escapeHtml(err.message)}</div>`;
+  } finally {
+    rp.memuat = false;
+  }
+}
+
+function rpTitikIkon(warna, teks) {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26"><circle cx="13" cy="13" r="10.5" fill="${warna}" `
+    + `stroke="#fff" stroke-width="2.5"/><text x="13" y="17.5" font-size="12" font-weight="700" fill="#fff" `
+    + `text-anchor="middle" font-family="Arial">${teks}</text></svg>`;
+  return { url: "data:image/svg+xml;charset=UTF-8," + encodeURIComponent(svg),
+           scaledSize: new google.maps.Size(26, 26), anchor: new google.maps.Point(13, 13) };
+}
+
+function rpGambar(data) {
+  const bounds = new google.maps.LatLngBounds();
+  const garisPutus = [{ icon: { path: "M 0,-1 0,1", strokeOpacity: 1, scale: 3 }, offset: "0", repeat: "12px" }];
+  data.leg.forEach((leg) => {
+    leg.potongan.forEach((p) => {
+      const path = p.coords.map(([x, y]) => ({ lat: y, lng: x }));
+      path.forEach((ll) => bounds.extend(ll));
+      const tanpa = p.kategori === "tanpa_data";
+      const pl = new google.maps.Polyline({
+        map: state.map, path, zIndex: 40, clickable: true,
+        strokeColor: RP_WARNA[p.kategori], strokeWeight: tanpa ? 3 : 5,
+        strokeOpacity: tanpa ? 0 : 0.85, icons: tanpa ? garisPutus : null,
+      });
+      pl.addListener("click", (e) => {
+        if (!state.hoverInfoWindow) return;
+        state.hoverInfoWindow.setContent(
+          `<b>Tahap ${leg.tahap}</b>: ${escapeHtml(leg.dari)} → ${escapeHtml(leg.ke)}<br>`
+          + `${RP_LABEL[p.kategori]} · leg ${leg.km.toLocaleString("id-ID")} km, ±${leg.jam_model} jam (model)`);
+        state.hoverInfoWindow.setPosition(e.latLng);
+        state.hoverInfoWindow.open(state.map);
+      });
+      rp.overlays.push(pl);
+    });
+  });
+  const [ax, ay] = data.asal.titik;
+  bounds.extend({ lat: ay, lng: ax });
+  rp.overlays.push(new google.maps.Marker({
+    map: state.map, position: { lat: ay, lng: ax }, zIndex: 60, title: `Asal: ${data.asal.label}`,
+    icon: rpTitikIkon("#111827", "A"),
+  }));
+  const sudah = new Set();
+  data.leg.forEach((leg) => {
+    const kunci = `${leg.tahap}|${leg.ke_titik.join(",")}`;
+    if (sudah.has(kunci)) return;
+    sudah.add(kunci);
+    const [x, y] = leg.ke_titik;
+    rp.overlays.push(new google.maps.Marker({
+      map: state.map, position: { lat: y, lng: x }, zIndex: 61,
+      title: `Tahap ${leg.tahap}: ${leg.ke} (${leg.ke_sumber})`,
+      icon: rpTitikIkon(RP_WARNA_TAHAP[(leg.tahap - 1) % RP_WARNA_TAHAP.length], String(leg.tahap)),
+    }));
+  });
+  if (!bounds.isEmpty()) state.map.fitBounds(bounds, 60);
+}
+
+function rpFmt(n, d = 1) {
+  return n == null ? "—" : Number(n).toLocaleString("id-ID", { maximumFractionDigits: d });
+}
+
+function rpRender(data) {
+  const rk = data.ringkasan;
+  const bar = ["sitia", "jalan_lain", "tanpa_data"].map((k) => {
+    const pct = rk.persen_kategori[k] || 0;
+    return pct ? `<span style="width:${pct}%;background:${RP_WARNA[k]}" title="${RP_LABEL[k]} ${pct}%"></span>` : "";
+  }).join("");
+  const legenda = ["sitia", "jalan_lain", "tanpa_data"].map((k) =>
+    `<div class="rp-leg-item"><span class="rp-swatch${k === "tanpa_data" ? " rp-putus" : ""}" style="--w:${RP_WARNA[k]}"></span>`
+    + `${RP_LABEL[k]}<b>${rpFmt(rk.km_kategori[k])} km · ${rpFmt(rk.persen_kategori[k])}%</b></div>`).join("");
+  const tahap = data.tahap.map((t) => {
+    const ikon = t.status === "ok" ? "bi-check-circle-fill rp-ok" : "bi-exclamation-triangle-fill rp-warn";
+    const isi = t.status === "ok" ? t.tujuan.map(escapeHtml).join("; ") : escapeHtml(t.catatan || "");
+    return `<li><i class="bi ${ikon}"></i> <b>${t.no}. ${escapeHtml(t.label)}</b> `
+      + `<small>(${t.simpul_di_provinsi} titik di data)</small><div class="rp-tahap-isi">${isi}</div></li>`;
+  }).join("");
+  const ruas = data.ruas.slice(0, 40).map((r) =>
+    `<tr><td><span class="rp-dot" style="background:${RP_WARNA[r.kategori]}"></span></td>`
+    + `<td>${escapeHtml(r.nama || "(tanpa nama)")}${r.no_koridor ? `<div class="rp-sub">Koridor ${escapeHtml(r.no_koridor)}`
+      + `${r.nama_koridor ? " · " + escapeHtml(r.nama_koridor) : ""}</div>` : ""}</td>`
+    + `<td>${escapeHtml(r.kelas)}</td><td class="num">${rpFmt(r.km_dilalui, 2)}</td>`
+    + `<td class="c">${r.kondisi_tersedia ? `<i class="bi bi-check-lg rp-ok"></i>` : "—"}</td></tr>`).join("");
+  const asalInfo = data.jenis_prod_asal ? ` · dari ruas koridor (${escapeHtml(data.jenis_prod_asal)})` : "";
+  document.getElementById("rpHasil").innerHTML = `
+    <div class="rp-judul">${escapeHtml(data.komoditas_label)}${asalInfo}</div>
+    <div class="rp-ringkas">Total ${rpFmt(rk.km_total)} km di ${data.leg.length} leg ·
+      ${rk.jumlah_ruas_sitia} ruas SITIA · ${rk.koridor_sitia_dilalui.length} koridor SITIA dilalui ·
+      ${rpFmt(rk.km_berdata_kondisi)} km berdata kondisi</div>
+    <div class="rp-bar">${bar}</div>
+    <div class="rp-legenda">${legenda}</div>
+    <ol class="rp-tahap">${tahap}</ol>
+    <details class="rp-detail" open><summary>Ruas yang dilalui (${data.ruas.length})</summary>
+      <div class="rp-tabel-wrap"><table class="rp-tabel"><thead><tr><th></th><th>Ruas</th><th>Kelas</th>
+        <th class="num">km</th><th class="c" title="Data kondisi B/S/RR/RB atau IRI tersedia">Kondisi</th></tr></thead>
+        <tbody>${ruas}</tbody></table></div>
+      ${data.ruas.length > 40 ? `<div class="rp-sub">40 ruas terpanjang ditampilkan.</div>` : ""}
+    </details>
+    <details class="rp-detail"><summary>Catatan metode</summary>
+      <ul class="rp-catatan">${data.catatan.map((c) => `<li>${escapeHtml(c)}</li>`).join("")}</ul></details>`;
+}
+
+async function rpToggleLayerBucket(cb, provinsi, kabupaten, layers) {
+  try {
+    if (!layers) {
+      const res = await fetch(`/api/maps/layers?${new URLSearchParams({ provinsi, kabupaten })}`);
+      layers = (await res.json()).map((l) => l.layer);
+      if (!layers.length) {
+        toast(`Layer ${provinsi} belum tersedia di database`, true);
+        cb.checked = false;
+        return;
+      }
+    }
+    for (const layer of layers) {
+      const key = mapLayerKey(provinsi, kabupaten, layer);
+      if (cb.checked) {
+        if (!state.mapLayers.active[key]) await showMapLayer(provinsi, kabupaten, layer);
+      } else if (state.mapLayers.active[key]) {
+        hideMapLayer(key);
+      }
+    }
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  document.getElementById("btnKoridorKomoditas").addEventListener("click", rpBuka);
+  document.getElementById("rpTutup").addEventListener("click", rpTutup);
+  document.getElementById("rpKomoditas").addEventListener("change", rpRenderTemplat);
+  document.getElementById("rpPilihAsal").addEventListener("click", rpTogglePilih);
+  document.getElementById("rpHapus").addEventListener("click", rpBersihkan);
+  document.getElementById("rpTampilSimpul").addEventListener("change", (e) =>
+    rpToggleLayerBucket(e.target, "SIMPUL RANTAI PASOK", RP_PROVINSI));
+  document.getElementById("rpTampilKoridor").addEventListener("change", (e) =>
+    rpToggleLayerBucket(e.target, "KORIDOR AWP-1", RP_PROVINSI, ["Koridor AWP-1"]));
+  // tombol aktif ikut padam kalau tool peta lain dipilih
+  document.querySelectorAll(".maptool-btn[data-tool]").forEach((b) => b.addEventListener("click", rpSyncTombol));
+});

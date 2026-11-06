@@ -1104,6 +1104,28 @@ bappenas.xlsx`, `Jalan Tol/`). Done and browser-verified:
     sides. Before, model-written row labels ("Kepadatan jalan") vs JSON keys
     (`kepadatan_jalan`) triggered false "tabel karangan" warnings.
 
+## Koridor Komoditas / rute rantai pasok (6 Nov 2026, pilot Sumut)
+
+Experimental, from `docs/VfM koridor/` (kajian + checklist; deck IRCIP AWP 1.1 CER
+slide #3). Feeds no score yet.
+- [rantai_pasok.py](rantai_pasok.py) builds a road graph in pure Python (no
+  pgRouting/scipy) from Jalan Nasional/Provinsi/Tol, Sumut kab/kota road layers and
+  PETA KORIDOR. Every route edge is tagged `sitia` (PETA KORIDOR, or another road
+  ≤30 m from one), `jalan_lain`, or `tanpa_data` (gap connector / point access,
+  straight line). Speeds per road class are a model, not measured.
+- `TEMPLAT` holds the chain per komoditas as data (padi: penggilingan → gudang →
+  pasar; perikanan: TPI → cold storage → pasar|pelabuhan; sawit: PKS → pelabuhan;
+  …). A stage with no simpul is reported, never invented.
+- Simpul: `scripts/import_simpul_rantai_pasok.py` → table `simpul_rantai_pasok` +
+  bucket `SIMPUL RANTAI PASOK`, from cached OSM (`docs/VfM koridor/sumber/`), existing
+  layers (Pasar, Pelabuhan Perikanan, Pelabuhan Umum RIPN) and an instansi CSV. OSM
+  has almost no penggilingan/PKS/cold storage; that CSV is the fix.
+- `GET /api/rantai-pasok/{templat,rute}` (in `_PATH_PENILAIAN`), panel
+  `#rpPanel` / [static/js/rantai-pasok.js](static/js/rantai-pasok.js), map clicks via
+  `state.mapTool = "rantai-pasok"` (hooks in map-bootstrap.js and the overlay click
+  handler). Graph is cached in `SharedCache("rantai_pasok_graf")` keyed by data
+  version; ~13 s to build on staging, ~500 MB per worker once loaded.
+
 ## Multi-modal transport data (Darat/Laut/Udara)
 
 A second, independent feature area (added 20 Aug 2026 from a `docs/New/`

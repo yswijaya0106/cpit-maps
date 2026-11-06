@@ -22,6 +22,7 @@ function initApp() {
       handleMeasureClick(pt);
       return;
     }
+    if (state.mapTool === "rantai-pasok") { rpKlikPeta(pt.lat, pt.lng, null); return; } // rantai-pasok.js
     if (state.mapTool && state.mapTool !== "add-point") return; // identify/select tools act on feature clicks only, see map-tools.js
     handleMapClick(pt);
   });

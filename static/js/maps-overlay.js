@@ -222,6 +222,10 @@ const MAP_LAYER_CATEGORIES = [
     match: (p) => p === "TUTUPAN LAHAN OSM" },
   // SHP Infrastruktur 2026 (scripts/import_infrastruktur_2026.py): 4 bucket nasional flat, tema baru
   // (bukan duplikat bandara/pelabuhan/KA yg sudah ada). Rencana Umum Jalan non-tol masuk JALAN NASIONAL.
+  // Simpul rantai pasok komoditas (scripts/import_simpul_rantai_pasok.py, pilot Sumut): OSM + layer DB +
+  // CSV instansi; dipakai panel Koridor Komoditas (rantai-pasok.js). Warna per jenis lewat _warna.
+  { id: "simpul-rantai-pasok", label: "Simpul Rantai Pasok (pilot Sumut)", icon: "bi-diagram-3",
+    match: (p) => p === "SIMPUL RANTAI PASOK" },
   { id: "logistik-ekonomi", label: "Logistik & Ekonomi", icon: "bi-shop",
     match: (p) => p === "LOGISTIK & EKONOMI" },
   { id: "sumber-daya-air", label: "Sumber Daya Air", icon: "bi-droplet-half",
@@ -649,6 +653,11 @@ async function showMapLayer(provinsi, kabupaten, layer) {
         handleMeasureClick({ lat: e.latLng.lat(), lng: e.latLng.lng() });
         return;
       }
+      if (state.mapTool === "rantai-pasok") {
+        // Koridor Komoditas (rantai-pasok.js): klik di atas ruas PETA KORIDOR membawa JENIS_PROD-nya
+        rpKlikPeta(e.latLng.lat(), e.latLng.lng(), e.feature);
+        return;
+      }
       if (state.mapTool === "add-point") {
         // Sama seperti measure di atas: tanpa ini, klik di atas layer overlay
         // tidak pernah sampai ke handleMapClick (map-bootstrap.js) karena
@@ -990,9 +999,20 @@ const POINT_GLYPHS = {
   bintang: "M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z",
   jalan: "M11 2h2v3h6l2 2.5L19 10h-6v12h-2V12H5l-2-2.5L5 7h6z",
   titik: "M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10z",
+  // Simpul rantai pasok (scripts/import_simpul_rantai_pasok.py), glyph sederhana buatan sendiri
+  pasar: "M3 4h18l2 5c0 1.7-1.3 3-3 3-1 0-1.9-.5-2.5-1.3-.6.8-1.5 1.3-2.5 1.3s-1.9-.5-2.5-1.3c-.6.8-1.5 1.3-2.5 1.3s-1.9-.5-2.5-1.3C6.9 11.5 6 12 5 12c-1.7 0-3-1.3-3-3l1-5zM4 13.6h2V19h12v-5.4h2V21H4zM9 15h6v4H9z",
+  padi: "M12 2c1.5 1.5 1.5 4 0 5.5C10.5 6 10.5 3.5 12 2zM8 5c2 .5 3.3 2.6 2.8 4.6-2-.5-3.3-2.6-2.8-4.6zm8 0c.5 2-.8 4.1-2.8 4.6-.5-2 .8-4.1 2.8-4.6zM7 10c2 .5 3.3 2.6 2.8 4.6-2-.5-3.3-2.6-2.8-4.6zm10 0c.5 2-.8 4.1-2.8 4.6-.5-2 .8-4.1 2.8-4.6zM11 9h2v13h-2z",
+  pabrik: "M2 21V10l6 3v-3l6 3V4h3v9l5-2v10zm4-4v2h2v-2zm5 0v2h2v-2zm5 0v2h2v-2z",
+  ikan: "M2 12c3-4 7-6 11-6 3 0 5.5 1.5 7 3l2-2v10l-2-2c-1.5 1.5-4 3-7 3-4 0-8-2-11-6zm13-2a1 1 0 1 0 0 2 1 1 0 0 0 0-2z",
+  dingin: "M11 2h2v4.6l2.3-1.3 1 1.7L13 9v2h2l2-3.3 1.7 1L17.4 11H22v2h-4.6l1.3 2.3-1.7 1L15 13h-2v2l3.3 2-1 1.7-2.3-1.3V22h-2v-4.6l-2.3 1.3-1-1.7L11 15v-2H9l-2 3.3-1.7-1L6.6 13H2v-2h4.6L5.3 8.7l1.7-1L9 11h2V9L7.7 7l1-1.7L11 6.6z",
 };
 // Aturan glyph per nama bucket+layer (urutan penting: yang lebih spesifik dulu).
 const POINT_GLYPH_RULES = [
+  [/^SIMPUL RANTAI PASOK::PASAR/, "pasar"],
+  [/^SIMPUL RANTAI PASOK::(PENGGILINGAN|PENGERING)/, "padi"],
+  [/^SIMPUL RANTAI PASOK::PABRIK/, "pabrik"],
+  [/^SIMPUL RANTAI PASOK::TPI/, "ikan"],
+  [/^SIMPUL RANTAI PASOK::COLD/, "dingin"],
   [/BPSDM/, "sekolah"],
   [/PERLINTASAN|TITIK POTONG|JPL/, "perlintasan"],
   [/JEMBATAN/, "jembatan"],

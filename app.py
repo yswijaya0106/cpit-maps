@@ -53,6 +53,7 @@ import auth  # noqa: E402
 import chat_providers  # noqa: E402
 import chat_dataset  # noqa: E402
 import cer_awp1  # noqa: E402
+import rantai_pasok  # noqa: E402
 import wilayah_pulau  # noqa: E402
 import road_safety  # noqa: E402
 import urban_darat  # noqa: E402
@@ -217,7 +218,8 @@ _AUTH_EXEMPT_PATHS = {"/api/auth/login", "/api/auth/me"}
 _PATH_PENILAIAN = re.compile(
     r"^/api/("
     r"usulan-inpres/(\d+/)?(ijd-score|npr|skor-prioritas-nasional|penilaian-bappenas|biaya-acuan)(/|$)"
-    r"|(prioritas-nasional|pagu-provinsi|alokasi-2-lapis|laporan-daerah-prioritas|biaya-konstruksi/acuan|cer-awp1)(/|$)"
+    r"|(prioritas-nasional|pagu-provinsi|alokasi-2-lapis|laporan-daerah-prioritas|biaya-konstruksi/acuan|cer-awp1"
+    r"|rantai-pasok)(/|$)"
     r"|data/(penilaian_bappenas_ai|cer_awp1_koridor)(/|$)"
     r")"
 )
@@ -3843,6 +3845,52 @@ def cer_awp1_export_xlsx(provinsi: list[str] = Query(default=[]), urut: str = "c
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f"attachment; filename={fname}"},
     )
+
+
+# ---------------------------------------------------------------------------
+# Koridor Komoditas / rute rantai pasok (pilot Sumut, eksperimental). Logika di
+# rantai_pasok.py; kajian & checklist di docs/VfM koridor/. Masuk _PATH_PENILAIAN
+# karena bagian dari alur pemilihan koridor CER.
+# ---------------------------------------------------------------------------
+@app.get("/api/rantai-pasok/templat")
+def rantai_pasok_templat():
+    with db_cursor() as cur:
+        cur.execute("SELECT to_regclass('simpul_rantai_pasok') IS NOT NULL AS ada")
+        ada = cur.fetchone()["ada"]
+        jml = {}
+        if ada:
+            cur.execute("SELECT provinsi, jenis, COUNT(*) AS n FROM simpul_rantai_pasok GROUP BY 1, 2")
+            for r in cur.fetchall():
+                jml.setdefault(r["provinsi"], {})[r["jenis"]] = r["n"]
+    return {
+        "provinsi": list(rantai_pasok.PROVINSI_PILOT),
+        "templat": rantai_pasok.TEMPLAT,
+        "simpul_per_provinsi": jml,
+        "simpul_tersedia": ada,
+        "kategori": {"sitia": "Ruas koridor SITIA", "jalan_lain": "Jalan lain (di luar koridor SITIA)",
+                     "tanpa_data": "Tanpa data jalan (garis lurus)"},
+    }
+
+
+@app.get("/api/rantai-pasok/rute")
+def rantai_pasok_rute(lon: float, lat: float, komoditas: str = "", jenis_prod: str = "",
+                      provinsi: str = "Sumatera Utara"):
+    """komoditas kosong -> disimpulkan dari jenis_prod (JENIS_PROD ruas PETA KORIDOR yang diklik)."""
+    if not komoditas:
+        komoditas = rantai_pasok.komoditas_dari_jenis_prod(jenis_prod) or ""
+        if not komoditas:
+            raise HTTPException(400, f"Komoditas tidak bisa disimpulkan dari jenis produksi '{jenis_prod or '-'}'"
+                                     "; pilih komoditas secara manual")
+    with db_cursor() as cur:
+        cur.execute("SELECT to_regclass('simpul_rantai_pasok') IS NOT NULL AS ada")
+        if not cur.fetchone()["ada"]:
+            raise HTTPException(503, "Tabel simpul_rantai_pasok belum ada: jalankan scripts/import_simpul_rantai_pasok.py")
+    try:
+        hasil = rantai_pasok.rute(provinsi, komoditas, lon, lat)
+        hasil["jenis_prod_asal"] = jenis_prod or None
+        return jsonable_encoder(hasil)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 def _ijd_score_dashboard(provinsi: str = "", tahun: int = 2026) -> dict:

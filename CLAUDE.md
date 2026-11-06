@@ -1125,20 +1125,20 @@ slide #3). Feeds no score yet.
   `state.mapTool = "rantai-pasok"` (hooks in map-bootstrap.js and the overlay click
   handler). Graph is cached in `SharedCache("rantai_pasok_graf")` keyed by data
   version; ~13 s to build on staging, ~500 MB per worker once loaded.
-- Tahap 3–4 (same day): the route response also carries `pembanding` (SITIA corridors
-  used: km used ÷ corridor length + old AWP-1 CER; corridors ≤5 km not used) and a
-  per-ruas **CER usulan** (`_cer_ruas`): condition from PETA KORIDOR / IRI / `KON_*`,
-  `cer_awp1.hitung_komponen` per km, log scale, pangan = input volume × `price` sheet
-  harga on the ruas actually crossed, missing components (ACC; PFA when 0) reweighted.
-  Not the official AWP-1 CER. Export: `/api/rantai-pasok/rute/export/xlsx`.
-- Each ruas also carries the old AWP-1 formula applied as-is (`cer_lama`, linear max,
-  total cost, missing = 0) for comparison; an accident proxy (Blackspot + LRK ≤100 m,
-  national roads only); and condition km rescaled to geometry length when the source
-  total is off by >50% (Serdang Bedagai is in metres). Volume at origin is auto-filled
-  from the origin kecamatan for sawit/perikanan only (`SUMBER_VOLUME`).
+- Ruas assessment (simplified 6 Nov 2026, kajian §7): only SITIA ruas are assessed, with two
+  separate numbers and no composite index: commodity value crossing the ruas (origin volume ×
+  `price` sheet harga, split per branch) and condition benefit per rupiah (ΔBOK ÷ standard cost
+  per km, `cer_awp1.hitung_komponen`). An earlier 6-component log-scaled "CER usulan" was removed:
+  the constant pangan term divided by cost ranked already-good ruas on top (top 30 averaged 99%
+  mantap). WT/GRK are not separate (rank-identical to BOK); PFA/accident per ruas have no data.
+  Non-SITIA ruas are listed as "kandidat usulan baru". `pembanding` lists SITIA corridors used
+  (km ÷ length + official AWP-1 CER). `templat_siap()` disables a commodity unless more than half
+  its stages have simpul (jagung, bawang merah off for now). Origin volume is auto-filled from the
+  origin kecamatan for sawit/perikanan (`SUMBER_VOLUME`). Export: 3 sheets.
 - `scripts/build_rekap_koridor_rantai_pasok.py` routes from every kecamatan per komoditas
   → `rantai_pasok_rekap_koridor` (which SITIA corridors no supply chain uses), read by
-  `GET /api/rantai-pasok/rekap`. Rerun after reimporting simpul, roads or PETA KORIDOR.
+  `GET /api/rantai-pasok/rekap`; skips (and clears) commodities `templat_siap()` rejects. Rerun
+  after reimporting simpul, roads or PETA KORIDOR.
 
 ## Multi-modal transport data (Darat/Laut/Udara)
 

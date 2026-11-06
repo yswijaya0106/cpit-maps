@@ -5,8 +5,10 @@ Kajian & checklist: docs/VfM koridor/. Untuk tiap komoditas di rantai_pasok.TEMP
 rute dijalankan dari titik wakil (ST_PointOnSurface) SETIAP kecamatan provinsi:
   - komoditas dgn data produksi kecamatan (rantai_pasok.SUMBER_VOLUME: sawit, perikanan):
     hanya kecamatan berproduksi > 0, volume = produksinya (ton/th);
-  - komoditas lain (padi, jagung, bawang merah): semua kecamatan, TANPA bobot volume
-    (kolom bobot_volume = false). Ini batas data, bukan pilihan metode.
+  - komoditas lain (padi): semua kecamatan, TANPA bobot volume (kolom bobot_volume = false).
+    Ini batas data, bukan pilihan metode.
+  - templat yang belum siap (rantai_pasok.templat_siap: jagung, bawang merah selama simpul antaranya
+    kosong) dilewati dan rekap lamanya dihapus.
 Per koridor SITIA (ID_KORIDOR): jumlah kecamatan asal yang rutenya melintas, km dilalui
 (maks per asal), volume melintas (bila ada bobot). Koridor yang tidak pernah dilalui tetap
 ditulis dgn status 'tidak dilalui'.
@@ -149,7 +151,19 @@ def main():
     a = ap.parse_args()
     kec = titik_kecamatan(a.provinsi)
     print(f"{len(kec)} kecamatan di {a.provinsi}")
+    g = rp.graf(a.provinsi)
+    jenis_ada = {s["jenis"] for s in g["simpul"] if s["node"] is not None}
     for kom in a.komoditas or list(rp.TEMPLAT):
+        siap, kosong = rp.templat_siap(jenis_ada, kom)
+        if not siap:
+            # templat nonaktif (kajian §7 S5): hapus rekap lama supaya angka menyesatkan tidak tertinggal
+            with db_cursor() as cur:
+                cur.execute("SELECT to_regclass('rantai_pasok_rekap_koridor') IS NOT NULL AS ada")
+                if cur.fetchone()["ada"]:
+                    cur.execute("DELETE FROM rantai_pasok_rekap_koridor WHERE provinsi=%s AND komoditas=%s",
+                                (a.provinsi, kom))
+            print(f"{kom}: dilewati, simpul belum ada ({', '.join(kosong)})")
+            continue
         rekap(a.provinsi, kom, kec)
 
 

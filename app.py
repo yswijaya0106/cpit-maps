@@ -3864,9 +3864,15 @@ def rantai_pasok_templat():
             cur.execute("SELECT provinsi, jenis, COUNT(*) AS n FROM simpul_rantai_pasok GROUP BY 1, 2")
             for r in cur.fetchall():
                 jml.setdefault(r["provinsi"], {})[r["jenis"]] = r["n"]
+    jenis_ada = {p: set(j) for p, j in jml.items()}
+    siap = {}
+    for k in rantai_pasok.TEMPLAT:
+        ok, kosong = rantai_pasok.templat_siap(jenis_ada.get("Sumatera Utara", set()), k)
+        siap[k] = {"siap": ok, "tahap_tanpa_simpul": kosong}
     return {
         "provinsi": list(rantai_pasok.PROVINSI_PILOT),
         "templat": rantai_pasok.TEMPLAT,
+        "templat_siap": siap,
         "simpul_per_provinsi": jml,
         "simpul_tersedia": ada,
         "kategori": {"sitia": "Ruas koridor SITIA", "jalan_lain": "Jalan lain (di luar koridor SITIA)",

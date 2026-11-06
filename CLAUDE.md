@@ -1124,7 +1124,9 @@ slide #3). Feeds no score yet.
   `#rpPanel` / [static/js/rantai-pasok.js](static/js/rantai-pasok.js), map clicks via
   `state.mapTool = "rantai-pasok"` (hooks in map-bootstrap.js and the overlay click
   handler). Graph is cached in `SharedCache("rantai_pasok_graf")` keyed by data
-  version; ~13 s to build on staging, ~500 MB per worker once loaded.
+  version; ~16 s to build on staging. Stored as stdlib `array`s (CSR adjacency, grid-hash snap
+  instead of a shapely STRtree): ~40 MB per worker once loaded, down from ~330 MB (6 Nov 2026,
+  75 test routes byte-identical).
 - Ruas assessment (simplified 6 Nov 2026, kajian §7): only SITIA ruas are assessed, with two
   separate numbers and no composite index: commodity value crossing the ruas (origin volume ×
   `price` sheet harga, split per branch) and condition benefit per rupiah (ΔBOK ÷ standard cost

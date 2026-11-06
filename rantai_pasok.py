@@ -21,6 +21,7 @@ utama dengan penghubung "tanpa data" <= PENGHUBUNG_MAKS_KM. Model kecepatan
 sederhana per kelas jalan (KECEPATAN_KMJ), bukan waktu tempuh terukur.
 """
 import heapq
+from array import array
 import math
 import re
 import time
@@ -39,6 +40,7 @@ SAMBUNG_UJUNG_M = 80
 PENGHUBUNG_MAKS_KM = 15
 SITIA_RADIUS_M = 30
 KOMPONEN_MIN_SNAP = 100       # node; komponen lebih kecil tidak dipakai sbg titik snap
+SNAP_SEL = 0.01               # derajat (~1,1 km); grid hash utk snap titik -> node terdekat
 SNAP_TANPA_DATA_M = 100       # akses titik->jalan di atas ini dilaporkan "tanpa data"
 KECEPATAN_KMJ = {"tol": 70, "nasional": 45, "provinsi": 35, "kabupaten": 25, "lain": 15, "tanpa_data": 10}
 KELAS_LABEL = {"tol": "Jalan Tol", "nasional": "Jalan Nasional", "provinsi": "Jalan Provinsi",
@@ -243,6 +245,41 @@ def _komponen(adj):
     return komp, ukuran
 
 
+def _grid_snap(idx, nx_, ny_):
+    """Grid hash sel SNAP_SEL -> array node. Pengganti STRtree Point (±286 rb objek GEOS per worker)."""
+    sel = defaultdict(list)
+    for i in idx:
+        sel[(int(nx_[i] // SNAP_SEL), int(ny_[i] // SNAP_SEL))].append(i)
+    return {k: array("i", v) for k, v in sel.items()}
+
+
+def _cari_snap(grid, nx_, ny_, lon, lat, maks_sel=500):
+    """Node terdekat (meter) dari grid; cincin sel diperluas sampai tak mungkin ada yang lebih dekat."""
+    cx, cy = int(lon // SNAP_SEL), int(lat // SNAP_SEL)
+    m_sel = SNAP_SEL * _m_per_derajat(lat)[0]      # lebar sel tersempit (arah bujur), meter
+    best, bd = None, math.inf
+    for r in range(maks_sel + 1):
+        for dx in range(-r, r + 1):
+            for dy in ((-r, r) if abs(dx) != r else range(-r, r + 1)):
+                for j in grid.get((cx + dx, cy + dy), ()):
+                    d = _jarak_m(lon, lat, nx_[j], ny_[j])
+                    if d < bd:
+                        best, bd = j, d
+        if best is not None and bd <= r * m_sel:
+            break
+    return best, bd
+
+
+def _csr(adj):
+    """Daftar ketetanggaan -> CSR (offset, tetangga, id tepi) dalam array int: ±141 MB -> ±6 MB."""
+    off, nbr, eid = array("i", [0]), array("i"), array("i")
+    for a in adj:
+        for v, e in a:
+            nbr.append(v); eid.append(e)
+        off.append(len(nbr))
+    return off, nbr, eid
+
+
 # ---------------------------------------------------------------------------
 # Pembangunan graf
 # ---------------------------------------------------------------------------
@@ -393,7 +430,7 @@ def bangun_graf(provinsi):
     komp, ukuran = _komponen(adj)
     utama = max(range(len(ukuran)), key=ukuran.__getitem__) if ukuran else -1
     idx_snap = [i for i in range(N) if ukuran[komp[i]] >= KOMPONEN_MIN_SNAP]
-    tree_snap = STRtree([Point(nx_[i], ny_[i]) for i in idx_snap]) if idx_snap else None
+    grid_snap = _grid_snap(idx_snap, nx_, ny_)
 
     # tandai ruas SITIA: fitur PETA KORIDOR, atau tepi jalan lain yang berimpit dengan ruas PETA KORIDOR
     esitia = [-1] * len(eu)
@@ -440,20 +477,19 @@ def bangun_graf(provinsi):
 
     # snap simpul ke graf (komponen besar terdekat)
     simpul_out = []
-    if tree_snap is not None and simpul:
-        (qi, ti), _ = tree_snap.query_nearest([Point(s["lon"], s["lat"]) for s in simpul], return_distance=True)
-        snap = {}
-        for a_i, t_i in zip(qi, ti):
-            snap.setdefault(int(a_i), idx_snap[t_i])
-        for i, s in enumerate(simpul):
-            n = snap.get(i)
-            d = _jarak_m(s["lon"], s["lat"], nx_[n], ny_[n]) if n is not None else None
-            simpul_out.append({**s, "node": n, "snap_m": d})
+    for s in simpul:
+        n, d = _cari_snap(grid_snap, nx_, ny_, s["lon"], s["lat"]) if grid_snap else (None, None)
+        simpul_out.append({**s, "node": n, "snap_m": d if n is not None else None})
 
+    adj_off, adj_v, adj_e = _csr(adj)
+    del adj
     return {
-        "provinsi": provinsi, "nx": nx_, "ny": ny_, "adj": [[(v, e) for v, e in a] for a in adj],
-        "eu": eu, "ev": ev, "elen": elen, "efit": efit, "ejam": ejam, "esitia": esitia,
-        "fitur": fitur, "komp": komp, "utama": utama, "idx_snap": idx_snap, "simpul": simpul_out,
+        # array numerik (bukan list objek Python): graf ±235 MB -> ±30 MB per worker (kajian §7.5)
+        "provinsi": provinsi, "nx": array("d", nx_), "ny": array("d", ny_),
+        "adj_off": adj_off, "adj_v": adj_v, "adj_e": adj_e,
+        "eu": array("i", eu), "ev": array("i", ev), "elen": array("d", elen), "efit": array("i", efit),
+        "ejam": array("d", ejam), "esitia": array("i", esitia),
+        "fitur": fitur, "grid_snap": grid_snap, "simpul": simpul_out,
         "statistik": {
             "fitur_jalan": len(fitur), "fitur_koridor_sitia": len(koridor_idx), "node": N, "tepi": len(eu),
             "sambung_silang": n_silang, "sambung_ujung": n_ujung, "komponen_awal": n_komponen_awal,
@@ -466,7 +502,7 @@ def bangun_graf(provinsi):
 
 
 _cache = SharedCache("rantai_pasok_graf", 7 * 24 * 3600)
-_proses = {}     # graf + STRtree per proses (STRtree tidak di-pickle)
+_proses = {}     # graf yang sedang dipakai proses ini
 
 
 def graf(provinsi):
@@ -475,7 +511,6 @@ def graf(provinsi):
     kunci = (provinsi, versi)
     if _proses.get("kunci") != kunci:
         g = _cache.get(kunci, lambda: bangun_graf(provinsi))
-        g["_tree"] = STRtree([Point(g["nx"][i], g["ny"][i]) for i in g["idx_snap"]])
         _proses.clear(); _proses.update({"kunci": kunci, "g": g})
     return _proses["g"]
 
@@ -586,7 +621,7 @@ def templat_siap(jenis_ada, komoditas):
 # ---------------------------------------------------------------------------
 def _dijkstra_k(g, sumber, target, k, maks_jam):
     """k target terdekat (jam) dari node sumber. target: dict node -> [indeks simpul]."""
-    adj, ejam = g["adj"], g["ejam"]
+    off, nbr, eid, ejam = g["adj_off"], g["adj_v"], g["adj_e"], g["ejam"]
     dist = {sumber: 0.0}
     prev = {}
     pq = [(0.0, sumber)]
@@ -599,7 +634,8 @@ def _dijkstra_k(g, sumber, target, k, maks_jam):
             break
         if u in target:
             hasil.append((u, d))
-        for v, e in adj[u]:
+        for j in range(off[u], off[u + 1]):
+            v, e = nbr[j], eid[j]
             nd = d + ejam[e]
             if nd < dist.get(v, math.inf):
                 dist[v] = nd; prev[v] = (u, e); heapq.heappush(pq, (nd, v))
@@ -615,9 +651,7 @@ def _jalur(prev, sumber, tujuan):
 
 
 def _snap(g, lon, lat):
-    i = g["_tree"].nearest(Point(lon, lat))
-    n = g["idx_snap"][i]
-    return n, _jarak_m(lon, lat, g["nx"][n], g["ny"][n])
+    return _cari_snap(g["grid_snap"], g["nx"], g["ny"], lon, lat)
 
 
 def _ringkas_leg(g, tepi, akses_awal_m, akses_akhir_m, titik_awal, titik_akhir):

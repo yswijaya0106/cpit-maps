@@ -43,8 +43,98 @@ function chatKonteksBagian() {
 function buildChatContext() {
   const mati = state.chat.konteksMati || new Set();
   const bagian = chatKonteksBagian().filter((b) => !mati.has(b.kunci));
-  if (!bagian.length) return null;
-  return Object.assign({}, ...bagian.map((b) => b.data));
+  const lampiran = (state.chat.lampiran || []).map((l) => l.file_id);
+  if (!bagian.length && !lampiran.length) return null;
+  // lampiran: hanya id; deskripsi & hak akses disusun server (app.py /api/chat)
+  return Object.assign({}, ...bagian.map((b) => b.data), lampiran.length ? { lampiran } : {});
+}
+
+/* ---------- Lampiran berkas (SHP / Excel / CSV / PDF) ----------
+   Diunggah ke /api/chat/unggah (chat_unggahan.py): tabel & SHP dimuat ke
+   PostgreSQL, PDF diekstrak teksnya. Id lampiran ikut dikirim di setiap
+   pertanyaan percakapan ini sampai dilepas / "Chat baru". */
+const CHAT_LAMPIRAN_KUNCI = "chatLampiran";
+const CHAT_LAMPIRAN_ACCEPT = ".zip,.shp,.dbf,.shx,.prj,.cpg,.geojson,.json,.kml,.kmz,.gpkg,.xlsx,.xlsm,.xls,.csv,.pdf";
+const CHAT_LAMPIRAN_IKON = { pdf: "bi-file-earmark-pdf", tabel: "bi-file-earmark-spreadsheet", spasial: "bi-map" };
+
+function chatLampiranSimpan() {
+  try { sessionStorage.setItem(CHAT_LAMPIRAN_KUNCI, JSON.stringify(state.chat.lampiran || [])); } catch (e) { /* abaikan */ }
+}
+function chatLampiranMuat() {
+  try {
+    const v = JSON.parse(sessionStorage.getItem(CHAT_LAMPIRAN_KUNCI) || "[]");
+    return Array.isArray(v) ? v : [];
+  } catch (e) { return []; }
+}
+
+function renderChatLampiran() {
+  const el = document.getElementById("chatLampiran");
+  if (!el) return;
+  const daftar = state.chat.lampiran || [];
+  const unggah = state.chat.mengunggah || [];
+  el.hidden = !daftar.length && !unggah.length;
+  el.innerHTML = daftar.map((l) => `
+      <span class="chat-lampiran-chip" title="${escapeHtml(`${l.nama_file}\n${l.ringkasan || ""}\nIkut dikirim di setiap pertanyaan percakapan ini.`)}">
+        <i class="bi ${CHAT_LAMPIRAN_IKON[l.jenis] || "bi-paperclip"}"></i>
+        <span class="chat-lampiran-nama">${escapeHtml(l.nama_file)}</span>
+        <span class="chat-lampiran-info">${escapeHtml(l.ringkasan || "")}</span>
+        <button type="button" class="chat-lampiran-hapus" data-id="${escapeHtml(l.file_id)}" aria-label="Lepas lampiran"><i class="bi bi-x"></i></button>
+      </span>`).join("")
+    + unggah.map((n) => `<span class="chat-lampiran-chip memuat"><span class="chat-spinner"></span><span class="chat-lampiran-nama">${escapeHtml(n)}</span><span class="chat-lampiran-info">membaca…</span></span>`).join("");
+  el.querySelectorAll(".chat-lampiran-hapus").forEach((b) => {
+    b.onclick = () => chatLampiranLepas(b.dataset.id);
+  });
+}
+
+function chatLampiranLepas(fileId, diamDiServer = false) {
+  state.chat.lampiran = (state.chat.lampiran || []).filter((l) => l.file_id !== fileId);
+  chatLampiranSimpan();
+  renderChatLampiran();
+  if (!diamDiServer) fetch(`/api/chat/unggah/${encodeURIComponent(fileId)}`, { method: "DELETE" }).catch(() => {});
+}
+
+async function chatUnggahBerkas(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  const total = files.reduce((a, f) => a + f.size, 0);
+  if (total > 50 * 1024 * 1024) { toast("Total berkas melebihi 50 MB", true); return; }
+  // SHP terpisah (.shp/.dbf/.shx/.prj) dikirim dlm satu permintaan supaya digabung server
+  const fd = new FormData();
+  files.forEach((f) => fd.append("files", f, f.name));
+  const nama = files.filter((f) => !/\.(dbf|shx|prj|cpg|sbn|sbx|qix|xml)$/i.test(f.name)).map((f) => f.name);
+  state.chat.mengunggah = [...(state.chat.mengunggah || []), ...nama];
+  renderChatLampiran();
+  try {
+    const res = await fetch("/api/chat/unggah", { method: "POST", body: fd });
+    if (!res.ok) {
+      let detail = "";
+      try { detail = (await res.json()).detail || ""; } catch (_) { /* bukan JSON */ }
+      throw new Error(detail || `HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    const ok = (data.lampiran || []).filter((l) => !l.galat);
+    const gagal = (data.lampiran || []).filter((l) => l.galat);
+    state.chat.lampiran = [...(state.chat.lampiran || []), ...ok];
+    chatLampiranSimpan();
+    if (gagal.length) toast(gagal.map((g) => `${g.nama_file}: ${g.galat}`).join(" · "), true);
+    const input = document.getElementById("chatInput");
+    if (ok.length && input && !input.value.trim()) {
+      input.value = ok.some((l) => l.jenis === "pdf")
+        ? "Baca lampiran ini, ringkas isi pentingnya, lalu kaitkan dengan data di aplikasi."
+        : "Analisis lampiran ini: ringkas isinya, tampilkan sebagai tabel/peta, dan kaitkan dengan data di aplikasi.";
+      input.dispatchEvent(new Event("input"));
+      input.focus();
+      input.select();
+    }
+  } catch (err) {
+    console.error(err);
+    toast(`Gagal mengunggah: ${err.message}`, true);
+  } finally {
+    const sisa = [...(state.chat.mengunggah || [])];
+    nama.forEach((n) => { const i = sisa.indexOf(n); if (i >= 0) sisa.splice(i, 1); });
+    state.chat.mengunggah = sisa;
+    renderChatLampiran();
+  }
 }
 
 function renderChatKonteks() {
@@ -505,7 +595,11 @@ function renderChatMessages() {
   chatCharts.forEach((c) => c.destroy());
   chatCharts = [];
   listEl.innerHTML = state.chat.messages.map((m, i) => {
-    if (m.role !== "assistant") return `<div class="chat-msg chat-msg-user">${escapeHtml(m.text)}</div>`;
+    if (m.role !== "assistant") {
+      const lamp = (m.lampiran || []).length
+        ? `<div class="chat-msg-lampiran">${m.lampiran.map((n) => `<span><i class="bi bi-paperclip"></i>${escapeHtml(n)}</span>`).join("")}</div>` : "";
+      return `<div class="chat-msg chat-msg-user">${escapeHtml(m.text)}${lamp}</div>`;
+    }
     const actions = m.actions || [];
     const cards = actions.map((a, j) => chatCardHtml(a, i, j)).join("");
     const contoh = m.contoh ? `<div class="chat-examples">${m.contoh.map((t) => `<button type="button" class="chat-example">${escapeHtml(t)}</button>`).join("")}</div>` : "";
@@ -634,7 +728,11 @@ function chatMuat() {
 async function sendChatMessage(text) {
   if (!text.trim() || state.chat.busy) return;
 
-  state.chat.messages.push({ role: "user", text: text.trim() });
+  // nama lampiran yg baru pertama kali ikut terkirim ditampilkan di balon pertanyaan
+  const sudah = new Set(state.chat.messages.flatMap((m) => m.lampiranId || []));
+  const baru = (state.chat.lampiran || []).filter((l) => !sudah.has(l.file_id));
+  state.chat.messages.push({ role: "user", text: text.trim(),
+    ...(baru.length ? { lampiran: baru.map((l) => l.nama_file), lampiranId: baru.map((l) => l.file_id) } : {}) });
   state.chat.busy = true;
   renderChatMessages();
 
@@ -719,7 +817,8 @@ function runChatAction(action) {
 
 const CHAT_GREETING = "Halo! Saya bisa menganalisis **seluruh data** aplikasi ini — usulan IJD, BPS, pelabuhan, bandara, " +
   "kereta api, Basarnas, koridor, dan layer peta — lalu menyajikannya sebagai **tabel, grafik, peta**, dan " +
-  "**unduhan Excel/Word**. Tanya bebas, atau coba contoh di bawah:";
+  "**unduhan Excel/Word**. Anda juga bisa **melampirkan berkas** (📎: SHP, Excel/CSV, PDF) untuk saya baca dan " +
+  "kaitkan dengan data aplikasi. Tanya bebas, atau coba contoh di bawah:";
 /* Contoh prompt DINAMIS: dulu 4 kalimat tetap. Sekarang (1) contoh kontekstual
    dari apa yg sedang dibuka user -- usulan yg dilihat, layer overlay aktif, rute
    aktif -- didahulukan, lalu (2) sisanya diacak dari CHAT_CONTOH_POOL dengan
@@ -798,7 +897,13 @@ function refreshChatContoh() {
   renderChatMessages();
 }
 
-function resetChat() {
+function resetChat({ pertahankanLampiran = false } = {}) {
+  if (!pertahankanLampiran) {
+    (state.chat.lampiran || []).forEach((l) => chatLampiranLepas(l.file_id));
+    state.chat.lampiran = [];
+    chatLampiranSimpan();
+    renderChatLampiran();
+  }
   state.chat.messages = [{ role: "assistant", text: CHAT_GREETING, contoh: chatContohDinamis() }];
   state.chat.busy = false;
   state.chat.konteksMati = new Set();
@@ -886,6 +991,29 @@ function bindChatPanel() {
     sendChatMessage("Tolong buatkan ringkasan singkat mengenai rute ini berdasarkan data yang tersedia.");
   });
 
+  const fileInput = document.getElementById("chatFileInput");
+  if (fileInput) {
+    fileInput.accept = CHAT_LAMPIRAN_ACCEPT;
+    document.getElementById("chatLampirBtn")?.addEventListener("click", () => fileInput.click());
+    fileInput.addEventListener("change", () => { chatUnggahBerkas(fileInput.files); fileInput.value = ""; });
+  }
+  // seret & lepas berkas ke panel chat
+  let seret = 0;
+  panel.addEventListener("dragenter", (e) => {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault(); seret++; panel.classList.add("chat-seret");
+  });
+  panel.addEventListener("dragover", (e) => { if (e.dataTransfer?.types?.includes("Files")) e.preventDefault(); });
+  panel.addEventListener("dragleave", () => { seret = Math.max(0, seret - 1); if (!seret) panel.classList.remove("chat-seret"); });
+  panel.addEventListener("drop", (e) => {
+    if (!e.dataTransfer?.files?.length) return;
+    e.preventDefault(); seret = 0; panel.classList.remove("chat-seret");
+    chatUnggahBerkas(e.dataTransfer.files);
+  });
+  state.chat.lampiran = chatLampiranMuat();
+  state.chat.mengunggah = [];
+  renderChatLampiran();
+
   const tersimpan = chatMuat();
   if (tersimpan) {
     // Kartu tabel/grafik dimuat ulang dari dataset server; layer peta hasil chat tidak dipulihkan.
@@ -893,7 +1021,7 @@ function bindChatPanel() {
     state.chat.konteksMati = new Set();
     renderChatMessages();
   } else {
-    resetChat();
+    resetChat({ pertahankanLampiran: true }); // lampiran yg diunggah sebelum reload tetap dipakai
   }
 }
 

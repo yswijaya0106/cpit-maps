@@ -499,6 +499,15 @@ _JEJAK = contextvars.ContextVar("chat_jejak", default=None)
 # Catatan topik terpilih utk request ini (Tahap 4a, _pilih_catatan), disisipkan
 # _chat_system_text. Dipilih sekali di _call_chat, dipakai ulang saat revisi.
 _CATATAN = contextvars.ContextVar("chat_catatan", default="")
+# Lampiran percakapan ini (chat_unggahan.py): nama tabel unggahan_chat.* dan id PDF
+# yg boleh dibaca. Diset app.py /api/chat per request (atur_lampiran), kosong = tanpa lampiran.
+_LAMPIRAN_TABEL = contextvars.ContextVar("chat_lampiran_tabel", default=frozenset())
+_LAMPIRAN_PDF = contextvars.ContextVar("chat_lampiran_pdf", default=frozenset())
+
+
+def atur_lampiran(tabel=(), pdf=()):
+    _LAMPIRAN_TABEL.set(frozenset(tabel or ()))
+    _LAMPIRAN_PDF.set(frozenset(pdf or ()))
 
 # Tahap 4a kajian agentic workflow: "PETA DATA" (sumber yg benar per topik) dulu
 # ditempel utuh di system prompt & terkirim ulang di tiap putaran tool. Kini tiap
@@ -912,10 +921,15 @@ def _tool_daftar_tabel_database(tabel=None, kelompok_layer=None) -> dict:
             return {"kelompok_layer": kelompok_layer, "layer": [jsonable_encoder(dict(r)) for r in rows],
                     "cara_query": "SELECT attrs->>'<kunci>', geom FROM map_layers WHERE provinsi=%s AND layer=... (kabupaten='' utk kelompok nasional)"}
         if tabel:
+            skema, nama_tabel = "public", tabel
+            if str(tabel).lower().startswith("unggahan_chat."):
+                skema, nama_tabel = "unggahan_chat", str(tabel).split(".", 1)[1].strip('"').lower()
+                if nama_tabel not in _LAMPIRAN_TABEL.get():
+                    return {"error": "Tabel unggahan itu bukan lampiran percakapan ini."}
             cur.execute(
                 "SELECT column_name, data_type FROM information_schema.columns "
-                "WHERE table_schema='public' AND table_name=%s ORDER BY ordinal_position",
-                (tabel,),
+                "WHERE table_schema=%s AND table_name=%s ORDER BY ordinal_position",
+                (skema, nama_tabel),
             )
             kolom = cur.fetchall()
             if not kolom:
@@ -943,6 +957,26 @@ def _tool_daftar_tabel_database(tabel=None, kelompok_layer=None) -> dict:
 
 
 _SQL_TABEL_TERLARANG = re.compile(r"\b(users|psc119_layanan|chat_log)\b", re.IGNORECASE)
+# Fungsi yg menjalankan SQL dinamis dari string (bisa menyusun nama tabel terlarang lewat
+# konkatenasi, lolos dari cek teks di atas & cek lampiran di bawah) atau mengubah sesi.
+_SQL_FUNGSI_TERLARANG = re.compile(
+    r"\b(query_to_xml\w*|table_to_xml\w*|cursor_to_xml\w*|schema_to_xml\w*|database_to_xml\w*|dblink\w*|set_config)\s*\(",
+    re.IGNORECASE)
+_SQL_SKEMA_UNGGAHAN = re.compile(r'"?unggahan_chat"?(\s*\.\s*"?([A-Za-z0-9_]+)"?)?', re.IGNORECASE)
+
+
+def _cek_akses_unggahan(sql: str) -> Optional[str]:
+    """Tabel unggahan_chat.* hanya boleh dibaca bila jadi lampiran percakapan ini
+    (pemiliknya sudah dicek app.py). Registri unggahan_chat.daftar tidak pernah boleh."""
+    if _SQL_FUNGSI_TERLARANG.search(sql):
+        return "Fungsi SQL dinamis (query_to_xml/table_to_xml/dblink/set_config) tidak diizinkan."
+    boleh = _LAMPIRAN_TABEL.get()
+    for m in _SQL_SKEMA_UNGGAHAN.finditer(sql):
+        nama = (m.group(2) or "").lower()
+        if not nama or nama not in boleh:
+            return ("Tabel unggahan_chat hanya bisa dibaca bila berkasnya dilampirkan di percakapan ini; "
+                    "pakai nama 'tabel_sql' persis dari daftar lampiran_pengguna di konteks.")
+    return None
 
 
 def _tool_jalankan_query_sql(sql=None, judul=None, actions=None) -> dict:
@@ -951,6 +985,9 @@ def _tool_jalankan_query_sql(sql=None, judul=None, actions=None) -> dict:
         return {"error": error}
     if _SQL_TABEL_TERLARANG.search(sql):
         return {"error": "Tabel akun pengguna, log chat, dan data pribadi layanan PSC119 tidak boleh diakses lewat chat."}
+    galat_unggahan = _cek_akses_unggahan(sql)
+    if galat_unggahan:
+        return {"error": galat_unggahan}
     if _tanpa_penilaian() and _TABEL_PENILAIAN.search(sql):
         return {"error": "Akun umum tidak memiliki akses ke hasil penilaian (tabel penilaian_bappenas_ai / cer_awp1_koridor)."}
     inti = sql.strip().rstrip(";")
@@ -1335,10 +1372,39 @@ CHAT_TOOLS += [{
             "required": ["nama"],
         },
     },
+}, {
+    "type": "function",
+    "function": {
+        "name": "baca_dokumen_lampiran",
+        "description": (
+            "Membaca teks PDF yang DILAMPIRKAN pengguna di percakapan ini (lihat lampiran_pengguna di konteks). "
+            "Baca per rentang halaman (maks ~14.000 karakter per panggilan, ikuti 'lanjutan' bila perlu) atau "
+            "cari kata kunci (beberapa kata dipisah koma) utk menemukan halaman relevan di dokumen panjang. "
+            "Data tabel/SHP lampiran TIDAK dibaca dgn tool ini, tapi dgn jalankan_query_sql."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "file_id": {"type": "string", "description": "file_id PDF dari lampiran_pengguna"},
+                "halaman_mulai": {"type": "integer", "description": "Halaman awal (1 = pertama). Default 1."},
+                "halaman_akhir": {"type": "integer", "description": "Halaman akhir (default halaman_mulai+9)."},
+                "cari": {"type": "string", "description": "Kata kunci, mis. 'jalan, preservasi'. Bila diisi, mengembalikan cuplikan per halaman."},
+            },
+            "required": ["file_id"],
+        },
+    },
 }]
 
 
+def _tool_baca_dokumen_lampiran(file_id=None, halaman_mulai=None, halaman_akhir=None, cari=None) -> dict:
+    if not file_id or file_id not in _LAMPIRAN_PDF.get():
+        return {"error": "file_id bukan PDF yang dilampirkan di percakapan ini (lihat lampiran_pengguna di konteks)."}
+    import chat_unggahan
+    return chat_unggahan.baca_pdf(file_id, halaman_mulai, halaman_akhir, cari)
+
+
 CHAT_TOOL_DISPATCH = {
+    "baca_dokumen_lampiran": _tool_baca_dokumen_lampiran,
     "cari_usulan_inpres": _tool_cari_usulan_inpres,
     "detail_usulan_inpres": _tool_detail_usulan_inpres,
     "analisa_geometri_kml_usulan": _tool_analisa_geometri_kml_usulan,

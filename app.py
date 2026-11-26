@@ -18,6 +18,7 @@ from dotenv import load_dotenv
 import os
 
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
@@ -52,6 +53,7 @@ from map_layer_labels import map_layer_label as _map_layer_label  # noqa: E402
 import auth  # noqa: E402
 import chat_providers  # noqa: E402
 import chat_dataset  # noqa: E402
+import chat_unggahan  # noqa: E402
 import cer_awp1  # noqa: E402
 import rantai_pasok  # noqa: E402
 import wilayah_pulau  # noqa: E402
@@ -10654,8 +10656,23 @@ def chat(payload: ChatRequest, request: Request):
     ident = _resolve_identity(request) or {}
     peran = getattr(request.state, "role", None)
     pertanyaan = next((m.text for m in reversed(payload.messages) if m.role == "user"), "")
+    # Lampiran (chat_unggahan.py): frontend hanya mengirim id; deskripsi & hak akses
+    # disusun di server dari registri, hanya utk lampiran milik pengguna ini.
+    context = dict(payload.context or {})
+    ids_lampiran = context.pop("lampiran", None) or []
+    tabel_boleh, pdf_boleh = set(), set()
+    if ids_lampiran:
+        try:
+            desk, tabel_boleh, pdf_boleh = chat_unggahan.deskripsi(
+                [str(i) for i in ids_lampiran if isinstance(i, (str, int))], ident.get("username"))
+        except Exception as e:
+            print(f"  [chat] gagal memuat lampiran: {e}")
+            desk = []
+        if desk:
+            context["lampiran_pengguna"] = {"cara_pakai": chat_unggahan.CARA_PAKAI, "berkas": desk}
+    chat_providers.atur_lampiran(tabel_boleh, pdf_boleh)
     try:
-        reply, actions, meta = chat_providers._call_chat(payload.messages, payload.context,
+        reply, actions, meta = chat_providers._call_chat(payload.messages, context or None,
                                                          ident.get("username"), peran)
     except HTTPException as e:
         _catat_chat_log(ident.get("username"), peran, pertanyaan, galat=str(e.detail)[:4000])
@@ -10669,6 +10686,37 @@ def chat(payload: ChatRequest, request: Request):
     # Memori langkah (tool/SQL/cuplikan hasil): disimpan frontend di pesan & dikirim
     # balik di riwayat supaya pertanyaan lanjutan bisa meneruskan, bukan menebak.
     return {"reply": reply, "actions": actions, "meta": tampil, "memori": meta.get("memori") or ""}
+
+
+@app.post("/api/chat/unggah")
+async def chat_unggah(request: Request, files: List[UploadFile] = File(...)):
+    """Lampiran chat: SHP (.zip atau .shp+.dbf+.shx+.prj sekaligus), GeoJSON/KML/KMZ/GPKG,
+    Excel/CSV, PDF. Tabel & spasial dimuat ke skema unggahan_chat, PDF diekstrak teksnya;
+    asisten membacanya bila id-nya dikirim di context.lampiran. Lihat chat_unggahan.py."""
+    ident = _resolve_identity(request) or {}
+    berkas = []
+    total = 0
+    for f in files[:30]:
+        isi = await f.read()
+        total += len(isi)
+        if total > chat_unggahan.MAKS_BYTE_TOTAL:
+            raise HTTPException(413, f"Total unggahan melebihi {chat_unggahan.MAKS_BYTE_TOTAL // (1024 * 1024)} MB")
+        berkas.append((f.filename or "berkas", isi))
+    if not berkas:
+        raise HTTPException(400, "Tidak ada berkas")
+    try:
+        hasil = await run_in_threadpool(chat_unggahan.proses, berkas, ident.get("username"))
+    except chat_unggahan.GalatUnggahan as e:
+        raise HTTPException(400, str(e))
+    return {"lampiran": hasil}
+
+
+@app.delete("/api/chat/unggah/{file_id}")
+def chat_unggah_hapus(file_id: str, request: Request):
+    ident = _resolve_identity(request) or {}
+    if not chat_unggahan.hapus(file_id, ident.get("username")):
+        raise HTTPException(404, "Lampiran tidak ditemukan")
+    return {"ok": True}
 
 
 class ChatUmpanBalik(BaseModel):

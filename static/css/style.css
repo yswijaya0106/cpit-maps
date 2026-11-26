@@ -2293,8 +2293,18 @@ html::-webkit-scrollbar, body::-webkit-scrollbar, .sidebar::-webkit-scrollbar, .
 .rp-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; }
 .rp-sub { color: var(--text-dim); font-size: 10.5px; }
 .rp-catatan { margin: 4px 0 0; padding-left: 16px; color: var(--text-dim); }
+/* Bisa digeser & diubah ukuran (dialog-ukur.js PANEL_GESER_UKUR) */
+.rp-panel.panel-geser-ukur { resize: both; overflow: hidden; min-width: 280px; min-height: 160px; max-width: calc(100% - 16px); }
+.rp-panel .rp-isi { flex: 1 1 auto; }
+.rp-panel.panel-diubah { max-height: calc(100% - 8px); }
+/* Panel diperbesar pengguna: tabel ikut memanjang, tidak menggulir sendiri di 260px */
+.rp-panel.panel-diubah .rp-tabel-wrap { max-height: none; }
+.panel-geser-ukur > .map-panel-header { cursor: move; user-select: none; touch-action: none; }
+.panel-geser-ukur.sedang-digeser { opacity: .92; box-shadow: 0 10px 30px rgba(0,0,0,.25); }
 @media (max-width: 900px) {
   .rp-panel { left: 16px; right: 16px; width: auto; max-height: 60%; }
+  .rp-panel.panel-geser-ukur { resize: none; min-width: 0; min-height: 0; }
+  .panel-geser-ukur > .map-panel-header { cursor: default; }
 }
 
 /* ---------- Dialog bisa diubah ukurannya (dialog-ukur.js, rapat 26 Nov 2026 butir 14) ---------- */

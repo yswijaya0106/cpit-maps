@@ -1141,6 +1141,11 @@ Analysis of every meeting point is in `docs/26112026/analisa_requirement_2611202
   header's ✕ (double-click on the header toggles too, right-click the button resets). Dragged size is
   saved per overlay id in localStorage `dialogUkuran`. Dynamic modals are picked up by a
   MutationObserver, so new modals need no extra code. Resize is off at ≤720px.
+- **Draggable/resizable map panels** (same file, `PANEL_GESER_UKUR`): floating panels inside the
+  map area (currently the Koridor Komoditas `#rpPanel`) can be dragged by their header and
+  resized from the corner; double-click the header resets. Position/size saved per panel in
+  localStorage (`rpPanelGeometri`); `.panel-diubah` lifts the 260px table cap once enlarged. Off at
+  ≤900px. Add another panel by adding `{id, kunci}` to `PANEL_GESER_UKUR` plus its CSS `resize`.
 
 ## Chat attachments (26 Nov 2026, [chat_unggahan.py](chat_unggahan.py))
 

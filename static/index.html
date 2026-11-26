@@ -60,6 +60,9 @@
             <!-- Tree ArcGIS-style: kategori (Jalan/Batas Administrasi/Simpul
                  Transportasi) -> provinsi -> kabupaten/kota -> layer (checkbox),
                  tiap tingkat di-expand lazy oleh maps-overlay.js. -->
+            <!-- Histori layer: pulihkan sesi terakhir + layer terakhir dipakai
+                 (maps-overlay.js renderRiwayatLayer). -->
+            <div class="maplayer-riwayat" id="mapLayerRiwayat" hidden></div>
             <div class="maplayer-tree" id="mapLayerTree"></div>
           </div>
         </div>
@@ -1216,6 +1219,10 @@
 
       <main class="map-area">
         <div id="map"></div>
+        <button type="button" class="sidebar-collapse-btn" id="btnSidebarCollapse"
+          title="Tutup panel kiri" aria-label="Tutup panel kiri" aria-expanded="true">
+          <i class="bi bi-chevron-left"></i>
+        </button>
         <div class="osm-attribution" id="osmAttribution" hidden>&copy; <a href="https://www.openstreetmap.org/copyright"
             target="_blank" rel="noopener">OpenStreetMap</a> contributors</div>
 
@@ -1340,7 +1347,13 @@
           <button type="button" class="btn btn-ghost btn-block btn-sm" id="btnChatSummary"><i class="bi bi-magic"></i>
             Ringkasan Rute</button>
           <div class="chat-konteks" id="chatKonteks" hidden></div>
+          <!-- Lampiran berkas utk dianalisis AI (chat.js chatUnggahBerkas, chat_unggahan.py) -->
+          <div class="chat-lampiran" id="chatLampiran" hidden></div>
           <form id="chatForm" class="chat-form">
+            <button type="button" class="chat-lampir-btn" id="chatLampirBtn"
+              title="Lampirkan berkas utk dianalisis AI: SHP (.zip atau .shp+.dbf+.shx+.prj), GeoJSON/KML/KMZ/GPKG, Excel/CSV, PDF (maks 50 MB). Bisa juga seret ke panel ini."
+              aria-label="Lampirkan berkas"><i class="bi bi-paperclip"></i></button>
+            <input type="file" id="chatFileInput" multiple hidden />
             <textarea id="chatInput" rows="1" placeholder="Tanya atau minta analisis data… (Shift+Enter = baris baru)"
               autocomplete="off"></textarea>
             <button type="submit" class="icon-btn" aria-label="Kirim"><i class="bi bi-send-fill"></i></button>
@@ -1365,6 +1378,7 @@
   </script>
   <script src="/js/state.js"></script>
   <script src="/js/utils.js"></script>
+  <script src="/js/dialog-ukur.js"></script>
   <script src="/js/data-viewer.js"></script>
   <script src="/js/dalam-angka.js"></script>
   <script src="/js/map-bootstrap.js"></script>

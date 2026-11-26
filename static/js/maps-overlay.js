@@ -45,6 +45,33 @@ function mapLayerColor(layerName) {
   return state.mapLayers.colors[layerName];
 }
 
+/* Warna pilihan user per layer (color picker di baris layer pohon overlay).
+   Bila diset, MENIMPA seluruh warna layer itu termasuk warna per kategori
+   (_warna, kelas jalan, bandara per pengelola, status stasiun); sub-legenda
+   kategori disembunyikan karena tidak berlaku lagi. Tombol reset mengembalikan
+   warna bawaan. Disimpan ikut sesi layer (simpanSesiLayer). */
+function warnaPilihanLayer(key) {
+  return (state.mapLayers.warnaPilihan || {})[key] || null;
+}
+function warnaLayer(key) {
+  return warnaPilihanLayer(key) || mapLayerColor(mapLayerRawName(key));
+}
+function setLayerWarna(key, warna) {
+  state.mapLayers.warnaPilihan = state.mapLayers.warnaPilihan || {};
+  if (warna) state.mapLayers.warnaPilihan[key] = warna;
+  else delete state.mapLayers.warnaPilihan[key];
+  applyLayerStyle(key);
+  if (typeof terapkanLabel === "function" && state.mapLayers.labelCfg?.[key]?.aktif) terapkanLabel(key);
+  updateMapLegend();
+  simpanSesiLayer();
+}
+// <input type=color> butuh #rrggbb
+function warnaHex6(c) {
+  const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(c || "").trim());
+  if (!m) return "#4f7cff";
+  return m[1].length === 3 ? "#" + m[1].split("").map((x) => x + x).join("") : "#" + m[1].toLowerCase();
+}
+
 // Warna preview murni dari hash nama layer -- stabil per nama, tapi TIDAK
 // menyentuh state.mapLayers.colors (jadi tidak mengurangi slot palet buat
 // layer yang benar-benar aktif). Dipakai di daftar checkbox pilihan layer.
@@ -100,6 +127,11 @@ async function initMapLayersControl() {
   if (!hasData) return; // folder Maps/ kosong, sembunyikan kontrol
   control.hidden = false;
   bindMapLayerToggle();
+  bindRiwayatLayer();
+  const sesi = bacaSesiLayer();
+  if (sesi.length) {
+    toast(`${sesi.length} layer dari sesi terakhir bisa dipulihkan lewat Overlay Peta`);
+  }
 }
 
 /* ---------- kategori & tree (ArcGIS-style: kategori -> provinsi -> [kabupaten
@@ -237,6 +269,26 @@ const MAP_LAYER_CATEGORIES = [
   { id: "jalan", label: "Jalan", icon: "bi-signpost-2", match: () => true }, // catch-all, HARUS terakhir
 ];
 
+/* Rapat 26 Nov 2026 butir 1: layer pelabuhan lama disembunyikan dari pohon
+   overlay. Yg tetap tampil: pelabuhan penyeberangan, TERSUS/TUKS, dan
+   PELABUHAN RIPN (dari Excel Database Pelabuhan Laut). Tahap 1 = HANYA
+   disembunyikan di UI; data di DB tidak dihapus karena masih dipakai Skor
+   Urgensi Pelabuhan, simpul_transportasi_kecamatan_radius (NPR/Aspek B),
+   profil Urban & Darat, dan chat. Set false untuk menampilkan lagi.
+   Lihat docs/26112026/analisa_requirement_26112026.md. */
+const SEMBUNYIKAN_PELABUHAN_LAMA = true;
+const BUCKET_PELABUHAN_LAMA = ["PELABUHAN", "PELABUHAN LAUT", "PELABUHAN PENUMPANG"];
+const LAYER_PELABUHAN_DIPERTAHANKAN = /penye(b|be)rangan|tersus|tuks/i;
+
+function bucketPelabuhanDisembunyikan(provinsi) {
+  return SEMBUNYIKAN_PELABUHAN_LAMA && BUCKET_PELABUHAN_LAMA.includes(provinsi);
+}
+function layerPelabuhanDisembunyikan(provinsi, layer) {
+  if (!SEMBUNYIKAN_PELABUHAN_LAMA || LAYER_PELABUHAN_DIPERTAHANKAN.test(layer || "")) return false;
+  if (BUCKET_PELABUHAN_LAMA.includes(provinsi)) return true;
+  return provinsi === "KONEKTIVITAS SIMPUL TRANSPORTASI" && /pelabuhan/i.test(layer || "");
+}
+
 function categoryForProvinsi(provinsi) {
   return MAP_LAYER_CATEGORIES.find((c) => c.match(provinsi));
 }
@@ -260,7 +312,7 @@ async function loadMapLayerTree() {
   if (!provinces.length) return false;
 
   const grouped = new Map(); // cat.id -> { cat, rows: [] }
-  provinces.forEach((p) => {
+  provinces.filter((p) => !bucketPelabuhanDisembunyikan(p.provinsi)).forEach((p) => {
     const cat = categoryForProvinsi(p.provinsi);
     if (!grouped.has(cat.id)) grouped.set(cat.id, { cat, rows: [] });
     grouped.get(cat.id).rows.push(p);
@@ -282,6 +334,7 @@ async function loadMapLayerTree() {
     // dan tanpa badge bila cuma satu (dulu tampil "1 provinsi" yg menyesatkan).
     const asliProvinsi = cat.id === "jalan";
     tree.appendChild(renderTreeNode({
+      kunci: `cat:${cat.id}`,
       icon: cat.icon,
       label: cat.label,
       count: asliProvinsi || rows.length > 1 ? rows.length : null,
@@ -302,6 +355,7 @@ async function loadMapLayerTree() {
   const jalanGroup = grouped.get("jalan");
   if (jalanGroup && jalanGroup.rows.length) {
     tree.appendChild(renderTreeNode({
+      kunci: "cat:peta-koridor",
       icon: "bi-signpost-split",
       label: "Peta Koridor",
       count: jalanGroup.rows.length,
@@ -319,6 +373,7 @@ function renderProvinsiChildren(rows, opts = {}) {
     .sort((a, b) => a.provinsi.localeCompare(b.provinsi))
     .forEach((p) => {
       frag.appendChild(renderTreeNode({
+        kunci: `prov:${p.provinsi}`,
         label: titleCaseWilayah(p.provinsi),
         count: p.kabupaten_count,
         countSuffix: "kab/kota",
@@ -367,6 +422,7 @@ async function loadKabupatenChildren(provinsi, opts = {}) {
       || (a.label || a.kabupaten).localeCompare(b.label || b.kabupaten))
     .forEach((r) => {
       frag.appendChild(renderTreeNode({
+        kunci: `kab:${r.kabupaten}`,
         label: r.label || r.kabupaten,
         count: r.layer_count,
         countSuffix: "layer",
@@ -393,6 +449,11 @@ async function loadLayerChildren(provinsi, kabupaten, opts = {}) {
   layers = opts.onlyLayer
     ? layers.filter((l) => l.layer === opts.onlyLayer)
     : layers.filter((l) => l.layer !== "PETA KORIDOR");
+  const sebelumSaring = layers.length;
+  layers = layers.filter((l) => !layerPelabuhanDisembunyikan(provinsi, l.layer));
+  if (!layers.length && sebelumSaring) {
+    return mapLayerTreeError("Layer pelabuhan lama disembunyikan; pakai Pelabuhan RIPN, Penyeberangan, atau TERSUS/TUKS");
+  }
   if (!layers.length) return mapLayerTreeError("Belum ada layer (.shp) untuk kabupaten ini");
 
   const frag = document.createDocumentFragment();
@@ -405,7 +466,7 @@ async function loadLayerChildren(provinsi, kabupaten, opts = {}) {
     row.className = "maplayer-item";
     row.innerHTML = `
       <input type="checkbox" ${isActive ? "checked" : ""} data-provinsi="${escapeHtml(provinsi)}" data-kabupaten="${escapeHtml(kabupaten)}" data-layer="${escapeHtml(l.layer)}" />
-      <span class="maplayer-swatch" style="background:${isActive ? mapLayerColor(l.layer) : mapLayerPreviewColor(l.layer)}"></span>
+      <span class="maplayer-swatch" style="background:${isActive ? warnaLayer(key) : mapLayerPreviewColor(l.layer)}"></span>
       <span class="maplayer-item-label" title="${escapeHtml(l.label)}">${escapeHtml(l.label)}</span>
       <span class="maplayer-item-size">${l.size_mb != null ? `${l.size_mb} MB` : ""}</span>
       <button type="button" class="maplayer-download" data-provinsi="${escapeHtml(provinsi)}" data-kabupaten="${escapeHtml(kabupaten)}" data-layer="${escapeHtml(l.layer)}"
@@ -413,6 +474,7 @@ async function loadLayerChildren(provinsi, kabupaten, opts = {}) {
       <div class="maplayer-kontrol" ${isActive ? "" : "hidden"}>
         <span class="maplayer-kontrol-item" title="Transparansi layer"><i class="bi bi-circle-half"></i><input type="range" class="maplayer-opacity" min="0" max="1" step="0.05" value="${opacity}" data-provinsi="${escapeHtml(provinsi)}" data-kabupaten="${escapeHtml(kabupaten)}" data-layer="${escapeHtml(l.layer)}" aria-label="Transparansi layer" /></span>
         <span class="maplayer-kontrol-item maplayer-iconsize-wrap" title="Ukuran ikon titik / tebal garis" ${isActive && layerJenisSkala(key) ? "" : "hidden"}><i class="bi bi-arrows-angle-expand"></i><input type="range" class="maplayer-iconsize" min="0.3" max="1.6" step="0.05" value="${(state.mapLayers.iconScale || {})[key] ?? 1}" data-provinsi="${escapeHtml(provinsi)}" data-kabupaten="${escapeHtml(kabupaten)}" data-layer="${escapeHtml(l.layer)}" aria-label="Ukuran ikon titik / tebal garis" /></span>
+        <span class="maplayer-kontrol-item maplayer-warna-wrap" title="Warna layer (menimpa warna kategori)"><input type="color" class="maplayer-warna" value="${warnaHex6(isActive ? warnaLayer(key) : mapLayerPreviewColor(l.layer))}" data-key="${escapeHtml(key)}" aria-label="Warna layer" /><button type="button" class="maplayer-warna-reset" data-key="${escapeHtml(key)}" title="Kembalikan warna bawaan" ${warnaPilihanLayer(key) ? "" : "hidden"}><i class="bi bi-arrow-counterclockwise"></i></button></span>
       </div>
     `;
     // Baris ini adalah <label> yg membungkus checkbox -- browser meneruskan klik APAPUN di
@@ -442,6 +504,32 @@ async function loadLayerChildren(provinsi, kabupaten, opts = {}) {
   return frag;
 }
 
+/* Saat panel dibuka, pohon dibangun ulang dari kosong -- buka otomatis cabang
+   kategori -> provinsi -> kabupaten yg memuat layer yg sedang dicentang,
+   supaya layer aktif langsung kelihatan (dan bisa dimatikan/diatur). */
+async function bukaPohonSesuaiAktif() {
+  const tree = document.getElementById("mapLayerTree");
+  const cari = (parent, kunci) => parent
+    && [...parent.children].find((n) => n.dataset && n.dataset.kunci === kunci);
+  const buka = async (node) => {
+    if (node && node._buka) await node._buka();
+    return node;
+  };
+  for (const key of Object.keys(state.mapLayers.active)) {
+    const m = state.mapLayers.meta[key];
+    const [provinsi, kabupaten, layer] = m ? [m.provinsi, m.kabupaten, m.layer] : key.split("::");
+    const catId = layer === "PETA KORIDOR" ? "peta-koridor" : categoryForProvinsi(provinsi)?.id;
+    const catNode = await buka(cari(tree, `cat:${catId}`));
+    if (!catNode) continue;
+    const provNode = await buka(cari(catNode._anak, `prov:${provinsi}`));
+    if (!provNode) continue;
+    // Bucket flat tanpa level kabupaten: layer langsung di bawah provinsi.
+    await buka(cari(provNode._anak, `kab:${kabupaten ?? ""}`));
+  }
+  const pertama = tree.querySelector('.maplayer-item input[type="checkbox"]:checked');
+  if (pertama) pertama.closest(".maplayer-item").scrollIntoView({ block: "nearest" });
+}
+
 function mapLayerTreeError(msg) {
   const div = document.createElement("div");
   div.className = "maplayer-loading";
@@ -453,9 +541,10 @@ function mapLayerTreeError(msg) {
    sekali (saat pertama dibuka), hasilnya menempel di DOM jadi buka/tutup
    berikutnya tinggal toggle hidden -- sama dgn semangat combo lama (data
    di-fetch saat dropdown dibuka, bukan semua sekaligus di awal). */
-function renderTreeNode({ icon, label, count, countSuffix, loadChildren }) {
+function renderTreeNode({ kunci, icon, label, count, countSuffix, loadChildren }) {
   const node = document.createElement("div");
   node.className = "maplayer-tree-node";
+  if (kunci != null) node.dataset.kunci = kunci;
 
   const row = document.createElement("div");
   row.className = "maplayer-tree-row";
@@ -471,21 +560,30 @@ function renderTreeNode({ icon, label, count, countSuffix, loadChildren }) {
   children.hidden = true;
 
   let loaded = false;
-  row.addEventListener("click", async () => {
-    const willOpen = children.hidden;
+  let memuat = null;
+  // Dipakai klik baris (toggle) dan bukaPohonSesuaiAktif() (paksa buka).
+  const setBuka = async (willOpen) => {
     if (willOpen && !loaded) {
-      children.hidden = false;
-      node.classList.add("open");
-      children.innerHTML = `<div class="maplayer-loading">Memuat...</div>`;
-      const result = await loadChildren();
-      children.innerHTML = "";
-      children.appendChild(result);
-      loaded = true;
+      if (!memuat) {
+        children.hidden = false;
+        node.classList.add("open");
+        children.innerHTML = `<div class="maplayer-loading">Memuat...</div>`;
+        memuat = (async () => {
+          const result = await loadChildren();
+          children.innerHTML = "";
+          children.appendChild(result);
+          loaded = true;
+        })();
+      }
+      await memuat;
       return;
     }
     children.hidden = !willOpen;
     node.classList.toggle("open", willOpen);
-  });
+  };
+  row.addEventListener("click", () => setBuka(children.hidden));
+  node._buka = () => setBuka(true);
+  node._anak = children;
 
   node.appendChild(row);
   node.appendChild(children);
@@ -573,6 +671,9 @@ function bindMapLayerToggle() {
     await loadMapLayerTree();
     panel.hidden = false;
     control.classList.add("open");
+    terapkanGeometriPanelOverlay(panel);
+    renderRiwayatLayer();
+    bukaPohonSesuaiAktif();
   });
 
   document.getElementById("mapLayerClose").addEventListener("click", (e) => {
@@ -580,9 +681,16 @@ function bindMapLayerToggle() {
     closePanel();
   });
 
+  // Geser/ubah ukuran: mouseup di luar panel memicu "click" pada leluhur
+  // bersama (mis. body) -- jangan anggap itu klik di luar panel.
+  let tekanDiPanel = false;
+  document.addEventListener("pointerdown", (e) => { tekanDiPanel = panel.contains(e.target); }, true);
   document.addEventListener("click", (e) => {
+    if (tekanDiPanel) { tekanDiPanel = false; return; }
     if (!panel.hidden && !control.contains(e.target)) closePanel();
   });
+
+  bindGeserUkurPanelOverlay(panel);
 
   treeEl.addEventListener("change", async (e) => {
     const cb = e.target.closest('input[type="checkbox"]');
@@ -600,9 +708,39 @@ function bindMapLayerToggle() {
     if (kontrol) kontrol.hidden = !cb.checked;
     const ukuran = cb.closest(".maplayer-item").querySelector(".maplayer-iconsize-wrap");
     if (ukuran) ukuran.hidden = !(cb.checked && layerJenisSkala(mapLayerKey(provinsi, kabupaten, layer)));
+    // swatch & color picker ikut warna yg benar2 dipakai setelah layer aktif
+    const kunciLayer = mapLayerKey(provinsi, kabupaten, layer);
+    if (cb.checked && state.mapLayers.active[kunciLayer]) sinkronWarnaBaris(kunciLayer);
   });
 
+  // Warna: 'input' tiap geser di color picker -> digabung per frame (layer besar berat di-restyle).
+  let warnaTunda = null;
+  const sinkronWarnaBaris = (key, warna) => {
+    const item = treeEl.querySelector(`.maplayer-warna[data-key="${CSS.escape(key)}"]`)?.closest(".maplayer-item");
+    if (!item) return;
+    const sw = item.querySelector(".maplayer-swatch");
+    if (sw) sw.style.background = warna || warnaLayer(key);
+    const reset = item.querySelector(".maplayer-warna-reset");
+    if (reset) reset.hidden = !warnaPilihanLayer(key);
+    const inp = item.querySelector(".maplayer-warna");
+    if (inp) inp.value = warnaHex6(warnaLayer(key));
+  };
+  treeEl.addEventListener("click", (e) => {
+    const reset = e.target.closest(".maplayer-warna-reset");
+    if (!reset) return;
+    e.preventDefault();
+    setLayerWarna(reset.dataset.key, null);
+    sinkronWarnaBaris(reset.dataset.key);
+  });
   treeEl.addEventListener("input", (e) => {
+    const pilih = e.target.closest(".maplayer-warna");
+    if (pilih) {
+      const key = pilih.dataset.key, warna = pilih.value;
+      if (!state.mapLayers.active[key]) return;
+      cancelAnimationFrame(warnaTunda);
+      warnaTunda = requestAnimationFrame(() => { setLayerWarna(key, warna); sinkronWarnaBaris(key, warna); });
+      return;
+    }
     const ukuran = e.target.closest(".maplayer-iconsize");
     if (ukuran) {
       const { provinsi, kabupaten, layer } = ukuran.dataset;
@@ -616,13 +754,267 @@ function bindMapLayerToggle() {
   });
 }
 
+/* ---------- panel Overlay Peta: geser (header) & ubah ukuran (pojok) ----------
+   Posisi disimpan dlm koordinat viewport lalu dikonversi ke left/top relatif
+   .topbar-maplayer (panel tetap position:absolute di sana), ukuran diambil
+   dari resize native CSS. Mobile (<=900px) panel mengalir di dropdown "...",
+   jadi geser/ukur dimatikan di sana (lihat style.css). */
+const PANEL_OVERLAY_KUNCI = "overlayPanelGeometri";
+const panelOverlayMobile = () => window.matchMedia("(max-width: 900px)").matches;
+
+function bacaGeometriPanelOverlay() {
+  try { return JSON.parse(localStorage.getItem(PANEL_OVERLAY_KUNCI)) || {}; } catch (e) { return {}; }
+}
+function simpanGeometriPanelOverlay(patch) {
+  const g = { ...bacaGeometriPanelOverlay(), ...patch };
+  try { localStorage.setItem(PANEL_OVERLAY_KUNCI, JSON.stringify(g)); } catch (e) { /* abaikan */ }
+}
+
+function posisikanPanelOverlay(panel, vx, vy) {
+  const w = panel.offsetWidth, h = panel.offsetHeight;
+  const x = Math.min(Math.max(vx, 4), Math.max(4, window.innerWidth - w - 4));
+  const y = Math.min(Math.max(vy, 4), Math.max(4, window.innerHeight - Math.min(h, 60)));
+  const induk = panel.offsetParent ? panel.offsetParent.getBoundingClientRect() : { left: 0, top: 0 };
+  panel.style.left = `${x - induk.left}px`;
+  panel.style.top = `${y - induk.top}px`;
+  panel.style.right = "auto";
+  return { x, y };
+}
+
+function terapkanGeometriPanelOverlay(panel) {
+  if (panelOverlayMobile()) return;
+  const g = bacaGeometriPanelOverlay();
+  if (g.w) panel.style.width = `${g.w}px`;
+  if (g.h) panel.style.height = `${g.h}px`;
+  if (g.x != null && g.y != null) posisikanPanelOverlay(panel, g.x, g.y);
+}
+
+function bindGeserUkurPanelOverlay(panel) {
+  const header = panel.querySelector(".maplayer-panel-header");
+  let geser = null;
+  header.addEventListener("pointerdown", (e) => {
+    if (panelOverlayMobile() || e.button !== 0 || e.target.closest("button")) return;
+    const r = panel.getBoundingClientRect();
+    geser = { dx: e.clientX - r.left, dy: e.clientY - r.top, id: e.pointerId };
+    header.setPointerCapture(e.pointerId);
+    panel.classList.add("sedang-digeser");
+    e.preventDefault();
+  });
+  header.addEventListener("pointermove", (e) => {
+    if (!geser || e.pointerId !== geser.id) return;
+    posisikanPanelOverlay(panel, e.clientX - geser.dx, e.clientY - geser.dy);
+  });
+  const selesai = (e) => {
+    if (!geser || e.pointerId !== geser.id) return;
+    geser = null;
+    panel.classList.remove("sedang-digeser");
+    const r = panel.getBoundingClientRect();
+    simpanGeometriPanelOverlay({ x: r.left, y: r.top });
+  };
+  header.addEventListener("pointerup", selesai);
+  header.addEventListener("pointercancel", selesai);
+  // Dobel-klik header: kembalikan ke posisi & ukuran bawaan.
+  header.addEventListener("dblclick", (e) => {
+    if (panelOverlayMobile() || e.target.closest("button")) return;
+    ["left", "top", "right", "width", "height"].forEach((k) => panel.style.removeProperty(k));
+    try { localStorage.removeItem(PANEL_OVERLAY_KUNCI); } catch (err) { /* abaikan */ }
+  });
+
+  // Ukuran dari handle resize native (pojok kanan bawah). Hanya simpan bila
+  // user benar2 mengubahnya (inline style width/height diset browser).
+  if (window.ResizeObserver) {
+    let tunda = null;
+    new ResizeObserver(() => {
+      if (panel.hidden || panelOverlayMobile() || !panel.style.height && !panel.style.width) return;
+      clearTimeout(tunda);
+      tunda = setTimeout(() => simpanGeometriPanelOverlay({ w: panel.offsetWidth, h: panel.offsetHeight }), 250);
+    }).observe(panel);
+  }
+}
+
+/* ---------- histori layer aktif ----------
+   Sesi: set layer yg terakhir aktif (+ transparansi, ukuran ikon, label),
+   disimpan tiap berubah. Set kosong ("Hapus semua") TIDAK menimpa sesi, jadi
+   set terakhir yg berisi tetap bisa dipulihkan sekali klik.
+   Terakhir dipakai: maks RIWAYAT_LAYER_MAKS layer, terbaru di atas.
+   Keduanya per browser (localStorage), bukan per akun. */
+const SESI_LAYER_KUNCI = "overlaySesiLayer";
+const RIWAYAT_LAYER_KUNCI = "overlayLayerTerakhir";
+const RIWAYAT_LAYER_MAKS = 10;
+
+function bacaJsonLokal(kunci) {
+  try { return JSON.parse(localStorage.getItem(kunci)) || []; } catch (e) { return []; }
+}
+function tulisJsonLokal(kunci, nilai) {
+  try { localStorage.setItem(kunci, JSON.stringify(nilai)); } catch (e) { /* abaikan */ }
+}
+function bacaSesiLayer() {
+  const v = bacaJsonLokal(SESI_LAYER_KUNCI);
+  return (Array.isArray(v) ? v : []).filter((r) => !layerPelabuhanDisembunyikan(r.provinsi, r.layer));
+}
+
+function simpanSesiLayer() {
+  clearTimeout(simpanSesiLayer._t);
+  simpanSesiLayer._t = setTimeout(() => {
+    const keys = Object.keys(state.mapLayers.active);
+    if (!keys.length) return;
+    tulisJsonLokal(SESI_LAYER_KUNCI, keys.map((key) => {
+      const m = state.mapLayers.meta[key] || {};
+      return {
+        provinsi: m.provinsi, kabupaten: m.kabupaten, layer: m.layer,
+        label: mapLayerDisplayLabel(key),
+        opacity: state.mapLayers.opacity[key],
+        iconScale: (state.mapLayers.iconScale || {})[key],
+        warna: warnaPilihanLayer(key) || undefined,
+        labelCfg: (state.mapLayers.labelCfg || {})[key],
+      };
+    }));
+  }, 300);
+}
+
+function catatLayerTerakhir(key, label) {
+  const m = state.mapLayers.meta[key];
+  if (!m) return;
+  const daftar = bacaJsonLokal(RIWAYAT_LAYER_KUNCI)
+    .filter((r) => mapLayerKey(r.provinsi, r.kabupaten, r.layer) !== key);
+  daftar.unshift({ provinsi: m.provinsi, kabupaten: m.kabupaten, layer: m.layer,
+    label: label || mapLayerDisplayLabel(key) });
+  tulisJsonLokal(RIWAYAT_LAYER_KUNCI, daftar.slice(0, RIWAYAT_LAYER_MAKS));
+  renderRiwayatLayer();
+}
+
+function konteksLayerRiwayat(r) {
+  const prov = titleCaseWilayah(r.provinsi || "");
+  return r.kabupaten ? `${prov} › ${r.kabupaten}` : prov;
+}
+
+function renderRiwayatLayer() {
+  const wadah = document.getElementById("mapLayerRiwayat");
+  if (!wadah) return;
+  const aktif = new Set(Object.keys(state.mapLayers.active));
+  const sesi = bacaSesiLayer();
+  const sisaSesi = sesi.filter((r) => !aktif.has(mapLayerKey(r.provinsi, r.kabupaten, r.layer)));
+  const terakhir = bacaJsonLokal(RIWAYAT_LAYER_KUNCI)
+    .filter((r) => !layerPelabuhanDisembunyikan(r.provinsi, r.layer));
+  if (!sisaSesi.length && !terakhir.length) { wadah.hidden = true; return; }
+  wadah.hidden = false;
+  const terbuka = wadah.querySelector("details")?.open ?? true;
+  wadah.innerHTML = `
+    ${sisaSesi.length ? `<button type="button" class="maplayer-pulihkan" data-aksi="pulihkan"
+        title="${escapeHtml(sisaSesi.map((r) => r.label || r.layer).join(", "))}">
+        <i class="bi bi-arrow-counterclockwise"></i>
+        Pulihkan layer sesi terakhir (${sisaSesi.length}${sisaSesi.length < sesi.length ? ` dari ${sesi.length}` : ""})
+      </button>` : ""}
+    ${terakhir.length ? `<details class="maplayer-riwayat-blok" ${terbuka ? "open" : ""}>
+        <summary><i class="bi bi-clock-history"></i> Terakhir dipakai
+          <button type="button" class="maplayer-riwayat-hapus" data-aksi="bersihkan" title="Hapus riwayat">Bersihkan</button>
+        </summary>
+        ${terakhir.map((r) => {
+          const key = mapLayerKey(r.provinsi, r.kabupaten, r.layer);
+          return `<label class="maplayer-riwayat-item" title="${escapeHtml(konteksLayerRiwayat(r))}">
+            <input type="checkbox" data-key="${escapeHtml(key)}" ${aktif.has(key) ? "checked" : ""} />
+            <span class="maplayer-riwayat-nama">${escapeHtml(r.label || r.layer)}</span>
+            <span class="maplayer-riwayat-konteks">${escapeHtml(konteksLayerRiwayat(r))}</span>
+          </label>`;
+        }).join("")}
+      </details>` : ""}
+  `;
+}
+
+async function pulihkanSesiLayer() {
+  const aktif = new Set(Object.keys(state.mapLayers.active));
+  const sesi = bacaSesiLayer().filter((r) => !aktif.has(mapLayerKey(r.provinsi, r.kabupaten, r.layer)));
+  if (!sesi.length) return;
+  const tombol = document.querySelector("#mapLayerRiwayat .maplayer-pulihkan");
+  if (tombol) { tombol.disabled = true; tombol.textContent = `Memulihkan ${sesi.length} layer...`; }
+  let gagal = 0;
+  for (const r of sesi) {
+    const key = mapLayerKey(r.provinsi, r.kabupaten, r.layer);
+    await showMapLayer(r.provinsi, r.kabupaten, r.layer, { tanpaPan: true });
+    if (!state.mapLayers.active[key]) { gagal++; continue; }
+    if (r.opacity != null) state.mapLayers.opacity[key] = r.opacity;
+    if (r.iconScale != null) {
+      state.mapLayers.iconScale = state.mapLayers.iconScale || {};
+      state.mapLayers.iconScale[key] = r.iconScale;
+    }
+    if (r.warna) {
+      state.mapLayers.warnaPilihan = state.mapLayers.warnaPilihan || {};
+      state.mapLayers.warnaPilihan[key] = r.warna;
+    }
+    if (r.labelCfg) {
+      state.mapLayers.labelCfg = state.mapLayers.labelCfg || {};
+      state.mapLayers.labelCfg[key] = r.labelCfg;
+    }
+    applyLayerStyle(key);
+    if (r.labelCfg && typeof terapkanLabel === "function") terapkanLabel(key);
+  }
+  updateMapLayerLabel();
+  updateMapLegend();
+  simpanSesiLayer();
+  renderRiwayatLayer();
+  // Sinkronkan checkbox pohon yg sedang terbuka + buka cabang layer yg dipulihkan.
+  Object.keys(state.mapLayers.active).forEach((key) => {
+    const cb = listCheckboxFor(key);
+    if (cb) {
+      cb.checked = true;
+      const item = cb.closest(".maplayer-item");
+      const kontrol = item?.querySelector(".maplayer-kontrol");
+      if (kontrol) kontrol.hidden = false;
+      const sw = item?.querySelector(".maplayer-swatch");
+      if (sw) sw.style.background = warnaLayer(key);
+      const inp = item?.querySelector(".maplayer-warna");
+      if (inp) inp.value = warnaHex6(warnaLayer(key));
+      const rs = item?.querySelector(".maplayer-warna-reset");
+      if (rs) rs.hidden = !warnaPilihanLayer(key);
+    }
+  });
+  if (!document.getElementById("mapLayerPanel").hidden) bukaPohonSesuaiAktif();
+  toast(gagal ? `${sesi.length - gagal} layer dipulihkan, ${gagal} gagal dimuat` : `${sesi.length} layer dipulihkan`, !!gagal);
+}
+
+function bindRiwayatLayer() {
+  const wadah = document.getElementById("mapLayerRiwayat");
+  if (!wadah) return;
+  wadah.addEventListener("click", (e) => {
+    const aksi = e.target.closest("[data-aksi]")?.dataset.aksi;
+    if (aksi === "pulihkan") pulihkanSesiLayer();
+    else if (aksi === "bersihkan") {
+      e.preventDefault(); // jangan toggle <details>
+      tulisJsonLokal(RIWAYAT_LAYER_KUNCI, []);
+      renderRiwayatLayer();
+    }
+  });
+  wadah.addEventListener("change", async (e) => {
+    const cb = e.target.closest("input[data-key]");
+    if (!cb) return;
+    const r = bacaJsonLokal(RIWAYAT_LAYER_KUNCI)
+      .find((x) => mapLayerKey(x.provinsi, x.kabupaten, x.layer) === cb.dataset.key);
+    if (!r) return;
+    cb.disabled = true;
+    if (cb.checked) {
+      await showMapLayer(r.provinsi, r.kabupaten, r.layer);
+      const tree = listCheckboxFor(cb.dataset.key);
+      if (tree) {
+        tree.checked = !!state.mapLayers.active[cb.dataset.key];
+        const kontrol = tree.closest(".maplayer-item")?.querySelector(".maplayer-kontrol");
+        if (kontrol) kontrol.hidden = !tree.checked;
+      }
+    } else {
+      hideMapLayer(cb.dataset.key);
+    }
+    cb.disabled = false;
+    updateMapLayerLabel();
+    renderRiwayatLayer();
+  });
+}
+
 function updateMapLayerLabel() {
   const label = document.getElementById("mapLayerLabel");
   const n = Object.keys(state.mapLayers.active).length;
   label.textContent = n ? `${n} layer aktif` : "Overlay Peta";
 }
 
-async function showMapLayer(provinsi, kabupaten, layer) {
+async function showMapLayer(provinsi, kabupaten, layer, opts = {}) {
   const key = mapLayerKey(provinsi, kabupaten, layer);
   if (state.mapLayers.active[key]) return;
   // Diisi di awal (bukan cuma saat sukses) supaya listCheckboxFor bisa
@@ -684,7 +1076,9 @@ async function showMapLayer(provinsi, kabupaten, layer) {
     if (layer === "KAPLIN STASIUN") bindKaplinLabelZoom();
     if (provinsi === "BATAS KECAMATAN") updateKecamatanLintasan();
     updateMapLegend();
-    panToLayerIfOffscreen(data);
+    if (!opts.tanpaPan) panToLayerIfOffscreen(data);
+    catatLayerTerakhir(key, geojson.label);
+    simpanSesiLayer();
   } catch (err) {
     console.error(err);
     toast("Gagal memuat layer peta", true);
@@ -753,6 +1147,7 @@ function setLayerIconScale(key, value) {
   state.mapLayers.iconScale = state.mapLayers.iconScale || {};
   state.mapLayers.iconScale[key] = value;
   applyLayerStyle(key);
+  simpanSesiLayer();
 }
 
 // Gaya ulang layer bertitik hanya saat "kelas" skala zoom berubah (bukan tiap zoom).
@@ -1061,7 +1456,27 @@ const BANDARA_WARNA = {
   biru: { atas: "#60a5fa", bawah: "#1d4ed8" },
   abu: { atas: "#9ca3af", bawah: "#4b5563" },
   unguTua: { atas: "#7c3aed", bawah: "#3b0764" },
+  oranye: { atas: "#fb923c", bawah: "#c2410c" },
+  teal: { atas: "#2dd4bf", bawah: "#0f766e" },
 };
+
+/* Rapat 26 Nov 2026 butir 5: layer "Bandara Kemenhub" dibedakan per pengelola
+   (atribut "Pengelola" dari hubud.kemenhub.go.id): InJourney (PT Angkasa Pura
+   Indonesia / Angkasa Pura I-II) vs UPT Ditjen Hubud (UPBU Kemenhub) vs lainnya
+   (Pemda, swasta, misionaris, ...). Warna & teks di sini juga dipakai legenda. */
+const BANDARA_KEMENHUB_LAYER = "Bandara Kemenhub";
+const BANDARA_PENGELOLA = [
+  { id: "injourney", re: /angkasa\s*pura|injourney/i, warna: BANDARA_WARNA.oranye.bawah,
+    teks: "InJourney (PT Angkasa Pura Indonesia)" },
+  { id: "kemenhub", re: /ditjen\s*hubud|kemenhub|upbu/i, warna: BANDARA_WARNA.biru.bawah,
+    teks: "UPT Ditjen Hubud (UPBU Kemenhub)" },
+  { id: "lain", re: /./, warna: BANDARA_WARNA.teal.bawah,
+    teks: "Lainnya (Pemda, swasta, misionaris, ...)" },
+];
+function bandaraPengelolaKelompok(feature) {
+  const v = String(feature?.getProperty?.("Pengelola") || "");
+  return BANDARA_PENGELOLA.find((k) => k.re.test(v)) || BANDARA_PENGELOLA[2];
+}
 
 function bandaraWarnaLayer(key) {
   const meta = state.mapLayers.meta[key] || {};
@@ -1123,7 +1538,7 @@ function layerLegendSymbolHtml(key, color, size = 18) {
   const img = (src) => `<img src="${src}" width="${size}" height="${size}" alt="" style="flex:none;vertical-align:middle">`;
   if (/Point/.test(type)) {
     const glyph = pointGlyphFor(key);
-    return img(pointIconUrl(glyph, glyph === "pesawat" ? bandaraWarnaLayer(key) : color));
+    return img(pointIconUrl(glyph, glyph === "pesawat" && !warnaPilihanLayer(key) ? bandaraWarnaLayer(key) : color));
   }
   const svg = /Polygon/.test(type)
     ? `<rect x="3" y="3" width="18" height="18" rx="2" fill="${color}" fill-opacity="0.45" stroke="${color}" stroke-width="2"/>`
@@ -1182,6 +1597,7 @@ const SIMPUL_RANTAI_PASOK_WARNA = [
 ];
 
 const LEGENDA_PER_LAYER = {
+  [BANDARA_KEMENHUB_LAYER]: BANDARA_PENGELOLA.map((k) => [k.warna, k.teks]),
   ...Object.fromEntries(SIMPUL_RANTAI_PASOK_WARNA.map(([l, w]) =>
     [`${l} (rantai pasok)`, [[w, `${l} (OSM / layer / data instansi; indikatif)`]]])),
   "Angkutan Bersubsidi Penumpang 2026": ANGKUTAN_SUBSIDI_STATUS,
@@ -1402,7 +1818,8 @@ function jalanKelasDiLayer(key) {
 function applyLayerStyle(key) {
   const data = state.mapLayers.active[key];
   if (!data) return;
-  const color = mapLayerColor(mapLayerRawName(key));
+  const warnaUser = warnaPilihanLayer(key);
+  const color = warnaUser || mapLayerColor(mapLayerRawName(key));
   const opacity = state.mapLayers.opacity[key] ?? 1;
   const isArus = mapLayerRawName(key).startsWith(ARUS_LAYER_PREFIX);
   const layerGlyph = pointGlyphFor(key);
@@ -1424,7 +1841,7 @@ function applyLayerStyle(key) {
       // titik dgn label (stasiun KAPLIN): nama tampil di atas titik mulai zoom tertentu
       const zoom = state.map ? state.map.getZoom() : 0;
       return {
-        icon: pointIcon(layerGlyph, "#1f2937", opacity, ukuranIkon(key, 20)),
+        icon: pointIcon(layerGlyph, warnaUser || "#1f2937", opacity, ukuranIkon(key, 20)),
         label: zoom >= KAPLIN_LABEL_MIN_ZOOM
           ? { text: String(feature.getProperty("_label")), fontSize: "11px", fontWeight: "600", color: "#111827" }
           : null,
@@ -1434,8 +1851,11 @@ function applyLayerStyle(key) {
     if (type === "Point" || type === "MultiPoint") {
       // _warna per titik dari server (mis. Perlintasan KA per BTP: warna per status penjagaan)
       const glyph = glyphPerJenis ? pointGlyphForFeature(layerGlyph, feature) : layerGlyph;
-      const pointColor = mapLayerRawName(key) === STASIUN_LAYER_NAME
+      const pointColor = warnaUser ? warnaUser
+        : mapLayerRawName(key) === STASIUN_LAYER_NAME
         ? stasiunStatusColor(feature.getProperty(STASIUN_STATUS_FIELD))
+        : glyph === "pesawat" && mapLayerRawName(key) === BANDARA_KEMENHUB_LAYER
+          ? bandaraPengelolaKelompok(feature).warna
         : glyph === "pesawat" ? bandaraWarnaLayer(key)
         : feature.getProperty("_warna") || color;
       const label = typeof labelTitik === "function" ? labelTitik(key, feature) : null; // menu klik kanan (layer-label.js)
@@ -1493,6 +1913,13 @@ function applyLayerStyle(key) {
   const putusAktif = !(state.mapLayers.putusUtuh || {})[key];
   data.setStyle((f) => {
     let st = gaya(f);
+    // warna pilihan user menimpa warna garis/poligon per kategori (kecuali sorotan
+    // kecamatan dilintasi rute, yg punya arti sendiri)
+    if (warnaUser && st && st.visible !== false && f.getProperty("DILINTASI_RUTE") !== "YA") {
+      st = { ...st };
+      if (st.strokeColor) st.strokeColor = warnaUser;
+      if (st.fillColor) st.fillColor = warnaUser;
+    }
     const garis = /LineString/.test(f.getGeometry()?.getType() || "");
     if (skalaGaris !== 1 && st && st.strokeWeight && garis) {
       st = { ...st, strokeWeight: Math.max(0.5, st.strokeWeight * skalaGaris) };
@@ -1530,6 +1957,7 @@ function bindKaplinLabelZoom() {
 function setLayerOpacity(key, value) {
   state.mapLayers.opacity[key] = value;
   applyLayerStyle(key);
+  simpanSesiLayer();
 }
 
 function hideMapLayer(key) {
@@ -1541,6 +1969,7 @@ function hideMapLayer(key) {
   delete state.mapLayers.active[key];
   delete state.mapLayers.opacity[key];
   if (state.mapLayers.iconScale) delete state.mapLayers.iconScale[key];
+  if (state.mapLayers.warnaPilihan) delete state.mapLayers.warnaPilihan[key];
   if (state.mapLayers.labelCfg) delete state.mapLayers.labelCfg[key];
   if (typeof hapusLabelPenanda === "function") hapusLabelPenanda(key);
   delete state.mapLayers.meta[key];
@@ -1548,6 +1977,8 @@ function hideMapLayer(key) {
   clearSelectionForLayer(key);
   updateMapLayerLabel();
   updateMapLegend();
+  simpanSesiLayer();
+  renderRiwayatLayer();
   // Kalau checkbox layer ini sedang tampil (konteks provinsi/kabupaten yang
   // sama sedang di-browse), sinkronkan tampilannya juga.
   const cb = listCheckboxFor(key);
@@ -1571,10 +2002,12 @@ function clearActiveMapLayers() {
   state.mapLayers.putusUtuh = {};
   state.mapLayers.active = {};
   state.mapLayers.opacity = {};
+  state.mapLayers.warnaPilihan = {};
   state.mapLayers.meta = {};
   state.mapLayers.lod = {};
   updateMapLayerLabel();
   updateMapLegend();
+  renderRiwayatLayer();
 }
 
 function listCheckboxFor(key) {

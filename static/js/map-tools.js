@@ -755,7 +755,7 @@ function renderSelectionPanel() {
     const row = document.createElement("div");
     row.className = "map-selection-item";
     row.innerHTML = `
-      <span class="maplayer-swatch" style="background:${mapLayerColor(mapLayerRawName(layer))}"></span>
+      <span class="maplayer-swatch" style="background:${warnaLayer(layer)}"></span>
       <span class="map-selection-item-label">${escapeHtml(String(label))}</span>
       <span class="map-selection-item-layer">${escapeHtml(mapLayerDisplayLabel(layer))}</span>
     `;
@@ -853,11 +853,13 @@ function updateMapLegend() {
     row.className = "map-legend-item";
     // simbol sesuai geometri: titik = ikon jenis (pesawat/jangkar/...) sama dgn di peta,
     // garis = garis patah, poligon = kotak berisi
-    const kelasJalan = jalanKelasDiLayer(key);
-    const warnaLegenda = kelasJalan.length === 1 ? JALAN_KELAS[kelasJalan[0]].warna
+    const warnaUser = warnaPilihanLayer(key);
+    // warna pilihan user menimpa kategori -> sub-legenda kategori tidak berlaku
+    const kelasJalan = warnaUser ? [] : jalanKelasDiLayer(key);
+    const warnaLegenda = warnaUser ? warnaUser : kelasJalan.length === 1 ? JALAN_KELAS[kelasJalan[0]].warna
       : kelasJalan.length > 1 ? JALAN_KELAS.kabkota.warna
       : raw === "PETA KORIDOR" ? KORIDOR_GAYA.warna : raw === AWP1_LAYER ? AWP1_WARNA : mapLayerColor(raw);
-    const simbol = layerLegendSymbolHtml(key, raw === STASIUN_LAYER_NAME ? STASIUN_STATUS_DEFAULT_COLOR
+    const simbol = layerLegendSymbolHtml(key, warnaUser ? warnaUser : raw === STASIUN_LAYER_NAME ? STASIUN_STATUS_DEFAULT_COLOR
       : raw === "KAPLIN STASIUN" ? "#1f2937" : warnaLegenda);
     row.innerHTML = `
       ${simbol || `<span class="maplayer-swatch" style="background:${warnaLegenda}"></span>`}
@@ -872,19 +874,20 @@ function updateMapLegend() {
     const isKlaster = meta && meta.provinsi === KLASTER_BUCKET;
     // swatch kotak utk poligon/titik, garis tipis utk layer garis (mis. Rencana Umum Jalan)
     const swatchPoligon = isKlaster || (!!LEGENDA_PER_LAYER[raw] && layerJenisSkala(key) !== "garis");
-    const kaplinLegend = raw === "KAPLIN PETAK JALAN" ? KAPLIN_UTILISASI_LEGEND
+    const kaplinLegend = warnaUser ? null : raw === "KAPLIN PETAK JALAN" ? KAPLIN_UTILISASI_LEGEND
       : raw === "KAPLIN KORIDOR UTAMA" ? KAPLIN_KORIDOR_LEGEND
       : isKlaster ? KLASTER_LEGEND
       : raw === PERLINTASAN_BTP_LAYER ? PERLINTASAN_BTP_LEGEND
       : raw === TOL_RENCANA_LAYER ? TOL_STATUS_LEGEND
       : RTRW_PAPSEL_LEGEND[raw] || LEGENDA_PER_LAYER[raw] || null;
     if (kaplinLegend) {
-      const titik = raw === PERLINTASAN_BTP_LAYER;
+      const titik = raw === PERLINTASAN_BTP_LAYER || raw === BANDARA_KEMENHUB_LAYER;
+      const glyphTitik = raw === BANDARA_KEMENHUB_LAYER ? "pesawat" : "perlintasan";
       const sub = document.createElement("div");
       sub.className = "map-legend-subitems";
       sub.innerHTML = kaplinLegend.map(([c, t]) => `
         <div class="map-legend-subitem">
-          ${titik ? `<img src="${pointIconUrl("perlintasan", c)}" width="14" height="14" alt="">`
+          ${titik ? `<img src="${pointIconUrl(glyphTitik, c)}" width="14" height="14" alt="">`
             : swatchPoligon ? `<span style="display:inline-block;width:28px;height:12px;background:${c};border-radius:2px"></span>`
             : legendaGarisSwatch(key, c, t)}
           <span class="map-legend-subitem-label">${escapeHtml(t)}</span>

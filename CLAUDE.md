@@ -1104,6 +1104,65 @@ bappenas.xlsx`, `Jalan Tol/`). Done and browser-verified:
     sides. Before, model-written row labels ("Kepadatan jalan") vs JSON keys
     (`kepadatan_jalan`) triggered false "tabel karangan" warnings.
 
+## Rapat 26 Nov 2026 (`docs/26112026/`)
+
+Analysis of every meeting point is in `docs/26112026/analisa_requirement_26112026.md`. Done
+(maps-overlay.js unless noted; not yet browser-verified):
+- **Left panel collapse** (desktop): `#btnSidebarCollapse` tab, `.layout.sidebar-collapsed`
+  (main.js, localStorage `sidebarTertutup`). Mobile keeps the hamburger.
+- **Overlay panel drag/resize**: drag by header, native CSS `resize` corner, double-click header
+  resets (`bindGeserUkurPanelOverlay`, localStorage `overlayPanelGeometri`). Disabled ≤900px.
+  On open, `bukaPohonSesuaiAktif()` expands category→provinsi→kab nodes holding active layers;
+  this needs `renderTreeNode({kunci})` (`cat:`/`prov:`/`kab:`).
+- **Active-layer history** (butir 7): `#mapLayerRiwayat` with "Pulihkan layer sesi terakhir" and
+  "Terakhir dipakai" (≤10). Per browser, localStorage `overlaySesiLayer`/`overlayLayerTerakhir`.
+  An empty set ("Hapus semua") never overwrites the saved session.
+- **Old pelabuhan layers hidden** (butir 1, tahap 1, UI only): `SEMBUNYIKAN_PELABUHAN_LAMA`
+  hides buckets PELABUHAN / PELABUHAN LAUT / PELABUHAN PENUMPANG and pelabuhan layers in
+  KONEKTIVITAS SIMPUL TRANSPORTASI, keeping penyeberangan, TERSUS/TUKS and PELABUHAN RIPN. DB rows
+  are NOT deleted: Skor Urgensi Pelabuhan, `simpul_transportasi_kecamatan_radius`, Urban & Darat
+  and chat still use them. Permanent deletion waits on confirming which Excel is meant.
+- **Bandara Kemenhub per pengelola** (butir 5): `BANDARA_PENGELOLA` colours the layer's points
+  InJourney (Angkasa Pura) orange, UPT Ditjen Hubud blue, others teal; the legend and print follow.
+- **Per-layer colour picker**: `<input type=color class="maplayer-warna" data-key>` in each
+  layer's `.maplayer-kontrol`, stored in `state.mapLayers.warnaPilihan[key]` (`setLayerWarna`,
+  `warnaLayer`). It overrides ALL of that layer's colours, including category `_warna`, road
+  class, bandara pengelola and stasiun status, but not the crossed-kecamatan highlight. Category
+  sub-legends are hidden on screen and in print while it's set. A reset button restores the
+  default. It is saved with the layer session. The input uses `data-key`, not `data-provinsi`, so
+  `listCheckboxFor()` doesn't match it.
+- **Resizable dialogs** (butir 14, [static/js/dialog-ukur.js](static/js/dialog-ukur.js), loaded after
+  utils.js): every `.datatable-modal`/`.print-modal`/`.pdf-modal` gets class `.dialog-ukur` (CSS
+  `resize: both`, capped to the viewport), a full-screen button `.dialog-max-btn` inserted before the
+  header's ✕ (double-click on the header toggles too, right-click the button resets). Dragged size is
+  saved per overlay id in localStorage `dialogUkuran`. Dynamic modals are picked up by a
+  MutationObserver, so new modals need no extra code. Resize is off at ≤720px.
+
+## Chat attachments (26 Nov 2026, [chat_unggahan.py](chat_unggahan.py))
+
+Users attach SHP (.zip, or .shp+.dbf+.shx+.prj together), GeoJSON/KML/KMZ/GPKG, Excel/CSV or PDF
+in the chat panel (📎 button or drag & drop; 50 MB per upload).
+- `POST /api/chat/unggah` / `DELETE /api/chat/unggah/{id}`.
+- **Tables and spatial data become real PostgreSQL tables** in schema `unggahan_chat`
+  (`u_<id>[_<n>]`, one per sheet/layer, `geom geometry(Geometry,4326)`, reprojected; Excel lat/lon
+  columns also get `geom`). The model analyses them with the existing `jalankan_query_sql`, so
+  spatial joins with `map_layers`/`usulan_inpres` and table/chart/map/xlsx output come for free.
+- Excel header row = first row of the top 30 that's mostly text, so report title rows are skipped.
+  Column names are simplified; the original header is kept as `asli`.
+- PDF text is stored per page in `.cache/chat_unggahan/<id>.json.gz` and read through the tool
+  `baca_dokumen_lampiran` (page range or keyword search). PyMuPDF is used if installed, else
+  `pypdf` (added to requirements). Scanned PDFs have no text, and that is reported.
+- The registry is `unggahan_chat.daftar`, with the owner = username. chat.js sends only
+  `context.lampiran` ids; app.py `/api/chat` builds `lampiran_pengguna` (columns, sample rows,
+  usage notes) for that user's files only, then calls `chat_providers.atur_lampiran()`.
+- `_cek_akses_unggahan` rejects SQL that touches any `unggahan_chat` name not attached to this
+  conversation, including the registry and `information_schema` lookups. It also rejects
+  dynamic-SQL functions (`query_to_xml`, `table_to_xml`, `dblink`, `set_config`) for every query.
+- Expiry is 7 days (tables dropped on first upload after a restart, PDFs deleted). "Chat baru" and
+  the chip ✕ delete immediately.
+- The DB user needs `CREATE` on the database for the schema. Run `pip install -r requirements.txt`
+  on staging for `pypdf`.
+
 ## Koridor Komoditas / rute rantai pasok (6 Nov 2026, pilot Sumut)
 
 Experimental, from `docs/VfM koridor/` (kajian + checklist; deck IRCIP AWP 1.1 CER

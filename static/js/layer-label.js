@@ -176,6 +176,7 @@ function bukaMenuLayer(key, x, y) {
     state.mapLayers.labelCfg = state.mapLayers.labelCfg || {};
     state.mapLayers.labelCfg[key] = { ...(labelCfg(key) || cfg), ...ubah };
     terapkanLabel(key);
+    if (typeof simpanSesiLayer === "function") simpanSesiLayer();
   };
   menu.addEventListener("input", (e) => {
     const aksi = e.target.dataset.aksi;

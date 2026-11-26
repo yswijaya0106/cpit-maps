@@ -43,6 +43,29 @@ function bindUI() {
     document.getElementById("sidebar").classList.toggle("open");
   });
 
+  // Buka/tutup panel kiri di desktop; pilihan diingat per browser.
+  (() => {
+    const layout = document.querySelector(".layout");
+    const btn = document.getElementById("btnSidebarCollapse");
+    const KUNCI = "sidebarTertutup";
+    const terapkan = (tutup) => {
+      layout.classList.toggle("sidebar-collapsed", tutup);
+      const label = tutup ? "Buka panel kiri" : "Tutup panel kiri";
+      btn.title = label;
+      btn.setAttribute("aria-label", label);
+      btn.setAttribute("aria-expanded", String(!tutup));
+      btn.querySelector("i").className = tutup ? "bi bi-chevron-right" : "bi bi-chevron-left";
+    };
+    let awal = false;
+    try { awal = localStorage.getItem(KUNCI) === "1"; } catch (e) { /* abaikan */ }
+    terapkan(awal);
+    btn.addEventListener("click", () => {
+      const tutup = !layout.classList.contains("sidebar-collapsed");
+      terapkan(tutup);
+      try { localStorage.setItem(KUNCI, tutup ? "1" : "0"); } catch (e) { /* abaikan */ }
+    });
+  })();
+
   // Dropdown "..." mobile (topbar-more) -- nav sekunder (basemap/overlay/
   // Data/Lokus Bappenas/Dalam Angka/Laporan Prioritas), lihat style.css
   // @media max-width:900px.

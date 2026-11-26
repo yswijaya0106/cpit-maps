@@ -108,6 +108,7 @@ function printLabelText(props, field) {
 // Sub-legenda: meniru updateMapLegend() (map-tools.js) supaya legenda cetak
 // sama dgn legenda di layar.
 function printLegendSubitems(key, raw, meta, jenis) {
+  if (warnaPilihanLayer(key)) return []; // warna pilihan user menimpa kategori
   // garis koridor/rencana digambar putus-putus di peta -> simbol legendanya juga (garis_putus)
   return printLegendSubitemsDasar(key, raw, meta, jenis).map((it) =>
     (it.jenis === "garis" && (garisPutusLayer(key) || /^rencana\b/i.test(it.teks)) ? { ...it, jenis: "garis_putus" } : it));
@@ -119,6 +120,7 @@ function printLegendSubitemsDasar(key, raw, meta, jenis) {
   else if (raw === "KAPLIN KORIDOR UTAMA") items = KAPLIN_KORIDOR_LEGEND;
   else if (meta && meta.provinsi === KLASTER_BUCKET) items = KLASTER_LEGEND;
   else if (raw === PERLINTASAN_BTP_LAYER) return PERLINTASAN_BTP_LEGEND.map(([warna, teks]) => ({ warna, teks, jenis: "titik" }));
+  else if (raw === BANDARA_KEMENHUB_LAYER) return BANDARA_PENGELOLA.map((k) => ({ warna: k.warna, teks: k.teks, jenis: "titik" }));
   else if (typeof RTRW_PAPSEL_LEGEND !== "undefined" && RTRW_PAPSEL_LEGEND[raw]) items = RTRW_PAPSEL_LEGEND[raw];
   else if (LEGENDA_PER_LAYER[raw]) items = LEGENDA_PER_LAYER[raw];
   if (items) return items.map(([warna, teks]) => ({ warna, teks, jenis }));
@@ -179,7 +181,7 @@ function printCollectOverlay(key, view, dupRaw) {
   const data = state.mapLayers.active[key];
   const meta = state.mapLayers.meta[key] || {};
   const raw = mapLayerRawName(key);
-  const color = mapLayerColor(raw);
+  const color = warnaLayer(key);
   const styleFn = data.getStyle();
   const feats = [];
   const fields = new Set();

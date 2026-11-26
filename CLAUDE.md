@@ -1118,10 +1118,14 @@ Analysis of every meeting point is in `docs/26112026/analisa_requirement_2611202
   "Terakhir dipakai" (≤10). Per browser, localStorage `overlaySesiLayer`/`overlayLayerTerakhir`.
   An empty set ("Hapus semua") never overwrites the saved session.
 - **Old pelabuhan layers hidden** (butir 1, tahap 1, UI only): `SEMBUNYIKAN_PELABUHAN_LAMA`
-  hides buckets PELABUHAN / PELABUHAN LAUT / PELABUHAN PENUMPANG and pelabuhan layers in
-  KONEKTIVITAS SIMPUL TRANSPORTASI, keeping penyeberangan, TERSUS/TUKS and PELABUHAN RIPN. DB rows
-  are NOT deleted: Skor Urgensi Pelabuhan, `simpul_transportasi_kecamatan_radius`, Urban & Darat
-  and chat still use them. Permanent deletion waits on confirming which Excel is meant.
+  hides buckets PELABUHAN / PELABUHAN LAUT / PELABUHAN PENUMPANG / PELABUHAN TERSUS/TUKS and
+  pelabuhan layers in KONEKTIVITAS SIMPUL TRANSPORTASI, keeping penyeberangan and PELABUHAN RIPN
+  (whose own TERSUS/TUKS layer replaces the old, identical-count 1,978-point one). The client
+  confirmed 26 Nov 2026 that the Drive "Database Pelabuhan Laut" Excel (= `import_pelabuhan_ripn.py`
+  source) is the replacement; the old sources sit in that Drive's OBSOLETE folder. DB rows are NOT
+  deleted: Skor Urgensi Pelabuhan, `simpul_transportasi_kecamatan_radius`, Urban & Darat and chat
+  still use them. The current Drive copy adds 2 kinerja-only ports (Arar, Tehoru) that aren't in
+  the RIPN list, so `import_pelabuhan_ripn.py` rejects it as-is; not re-imported.
 - **Bandara Kemenhub per pengelola** (butir 5): `BANDARA_PENGELOLA` colours the layer's points
   InJourney (Angkasa Pura) orange, UPT Ditjen Hubud blue, others teal; the legend and print follow.
 - **Per-layer colour picker**: `<input type=color class="maplayer-warna" data-key>` in each

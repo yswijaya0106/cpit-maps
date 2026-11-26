@@ -270,22 +270,26 @@ const MAP_LAYER_CATEGORIES = [
 ];
 
 /* Rapat 26 Nov 2026 butir 1: layer pelabuhan lama disembunyikan dari pohon
-   overlay. Yg tetap tampil: pelabuhan penyeberangan, TERSUS/TUKS, dan
-   PELABUHAN RIPN (dari Excel Database Pelabuhan Laut). Tahap 1 = HANYA
+   overlay. Yg tetap tampil: pelabuhan penyeberangan dan PELABUHAN RIPN (dari
+   Excel Database Pelabuhan Laut, termasuk layer TERSUS/TUKS-nya). Klien
+   mengonfirmasi 26 Nov 2026 bahwa Excel itu pengganti data lama; layer lama
+   "PELABUHAN TERSUS/TUKS" (1.978 titik, sumbernya di folder OBSOLETE Drive)
+   kembar dgn layer TERSUS/TUKS RIPN, jadi ikut disembunyikan. Tahap 1 = HANYA
    disembunyikan di UI; data di DB tidak dihapus karena masih dipakai Skor
    Urgensi Pelabuhan, simpul_transportasi_kecamatan_radius (NPR/Aspek B),
    profil Urban & Darat, dan chat. Set false untuk menampilkan lagi.
    Lihat docs/26112026/analisa_requirement_26112026.md. */
 const SEMBUNYIKAN_PELABUHAN_LAMA = true;
-const BUCKET_PELABUHAN_LAMA = ["PELABUHAN", "PELABUHAN LAUT", "PELABUHAN PENUMPANG"];
-const LAYER_PELABUHAN_DIPERTAHANKAN = /penye(b|be)rangan|tersus|tuks/i;
+const BUCKET_PELABUHAN_LAMA = ["PELABUHAN", "PELABUHAN LAUT", "PELABUHAN PENUMPANG", "PELABUHAN TERSUS/TUKS"];
+const LAYER_PELABUHAN_DIPERTAHANKAN = /penye(b|be)rangan/i;
 
 function bucketPelabuhanDisembunyikan(provinsi) {
   return SEMBUNYIKAN_PELABUHAN_LAMA && BUCKET_PELABUHAN_LAMA.includes(provinsi);
 }
 function layerPelabuhanDisembunyikan(provinsi, layer) {
-  if (!SEMBUNYIKAN_PELABUHAN_LAMA || LAYER_PELABUHAN_DIPERTAHANKAN.test(layer || "")) return false;
+  if (!SEMBUNYIKAN_PELABUHAN_LAMA) return false;
   if (BUCKET_PELABUHAN_LAMA.includes(provinsi)) return true;
+  if (LAYER_PELABUHAN_DIPERTAHANKAN.test(layer || "")) return false;
   return provinsi === "KONEKTIVITAS SIMPUL TRANSPORTASI" && /pelabuhan/i.test(layer || "");
 }
 

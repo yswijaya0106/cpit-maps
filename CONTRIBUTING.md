@@ -14,7 +14,7 @@ python app.py
 
 `.env` needs `GOOGLE_MAPS_API_KEY` at minimum; `PG_*` (PostgreSQL) for
 anything touching usulan/IJD/CPIT data (most of the recent work). See
-CLAUDE.md's Run section for the full list and what breaks without each key.
+`panduan/run-dan-auth.md` for the full list and what breaks without each key.
 
 ## Adding a new import/build script
 
@@ -90,5 +90,10 @@ a scoring function doesn't tell you a CSS `[hidden]` override is missing.
   time to rediscover (an environment bug, a data-format surprise, a design
   decision that isn't obvious from the code). Don't log routine work here.
 - `CLAUDE.md` — update when the *shape* of the codebase changes (new
-  top-level module, new endpoint category, new required env var) — not for
-  every feature.
+  top-level module, new endpoint category, new required env var) or a rule
+  every session must know — not for every feature. Keep it < 250 lines.
+- `panduan/<area>.md` — feature detail and decision history (what used to
+  grow CLAUDE.md). Add to the matching file; a new area gets a new file plus
+  one row in CLAUDE.md's Panduan index.
+- `tests/` — add a test when you change a confirmed scoring rule or fix a
+  bug in pure logic; `python -m pytest` must stay green.

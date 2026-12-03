@@ -1,0 +1,239 @@
+# Asisten chat AI & lampiran (detail)
+
+> Dipindah utuh dari CLAUDE.md pada 3 Des 2026 (baris 627–836 dan 1150–1174 versi lama) agar CLAUDE.md tetap ringkas. Isi tidak diubah selain link relatif yang disesuaikan ke `../`.
+
+- `POST /api/chat` — chat assistant, logic lives in `chat_providers.py`
+  (route/dispatch stays in app.py, `chat()` returns `{"reply", "actions"}` —
+  see below for `actions`). Providers are tried in order
+  Claude → DeepSeek → Groq → Grok → OpenAI → Gemini depending on which API
+  keys exist (`_llm_plain` in app.py has its own order: Groq → Grok →
+  OpenAI → Claude → DeepSeek → Gemini).
+  The model gets a compact context of the currently viewed route plus
+  `CHAT_TOOLS`: three original fixed read-only helpers (search/detail/
+  KML-geometry of usulan, calling existing parameterized-query functions)
+  **plus**, added 27 Jul 2026 on explicit user request (superseding the old
+  "never give the model free-form SQL" stance):
+  - `daftar_tabel_database` — schema introspection (list tables, or columns
+    of one table).
+  - `jalankan_query_sql` — arbitrary single-statement `SELECT`/`WITH` across
+    every table in `public`, capped at 200 rows, 8s `statement_timeout`.
+    Genuinely free-form SQL, not a query builder — the safety model is two
+    independent layers, not "trust the regex": (1) text validation rejects
+    multiple statements and any DDL/DML keyword anywhere in the string
+    (`_SQL_KEYWORD_TERLARANG`), but (2) the real backstop is
+    `SET TRANSACTION READ ONLY` issued before the query runs, which
+    PostgreSQL itself enforces against every write path — including a
+    data-modifying CTE smuggled inside a syntactically-SELECT statement
+    (`WITH x AS (DELETE ... RETURNING *) SELECT * FROM x`) that would slip
+    past a keyword-only filter. Verified directly: same statement run
+    without the keyword-regex layer still gets rejected by Postgres with
+    `ReadOnlySqlTransaction`. Don't remove the `SET TRANSACTION READ ONLY`
+    call thinking the regex alone is sufficient.
+  - `hitung_skor_ijd_usulan` — IJD teknokratik score isn't stored anywhere
+    (computed on-the-fly by a weighted multi-component formula), so
+    `jalankan_query_sql` can't answer score questions at all; this calls
+    `usulan_inpres_ijd_score`/`_compute_ijd_score` directly instead of
+    letting the model guess at replicating the algorithm via SQL.
+  - `daftar_layer_peta_overlay` / `analisa_spasial_usulan` — spatial
+    questions against the map overlay layers (`map_layers`, real PostGIS
+    geometry) for a given usulan's route: nearest-N features + distance +
+    intersection test, via `ST_GeomFromGeoJSON` cast (done in SQL, not
+    Python/shapely, so none of the shapely/numpy MultiPolygon-from-dict bugs
+    elsewhere in this codebase apply here) and a KNN `<->` ORDER BY so it
+    uses `idx_map_layers_geom` instead of a full scan. Usulan route geometry
+    itself (`usulan_inpres.geom_geojson`) is plain JSON text, not a native
+    geometry column — that's why this needs its own tool rather than being
+    answerable through `jalankan_query_sql`. `daftar_layer_peta_overlay`
+    exists because the model needs the exact `(provinsi, kabupaten, layer)`
+    triple first (reuses `maps_provinces`/`maps_kabupaten`/`maps_layers`
+    directly) — **gotcha**: national flat buckets (`BANDARA`, `JALAN
+    NASIONAL`, `BATAS PROVINSI`, etc.) have `kabupaten=""` as their one
+    real, non-omittable value, not "no kabupaten yet" — the tool
+    distinguishes this by checking `kabupaten is None` (not given) vs
+    `kabupaten == ""` (given, flat bucket), not a truthiness check; a
+    truthiness check silently gets stuck one level too shallow, which is
+    the exact bug this was fixed from. In practice this 3-hop discovery
+    (list buckets → list sub-wilayah → list layers → query) is only
+    reliably chained by stronger models — observed gpt-4o-mini give up and
+    report "no data" without ever calling `analisa_spasial_usulan` for the
+    empty-kabupaten case, consistent with the same-model checklist-skipping
+    behavior already documented for the bulk Bappenas narrative above.
+  - `tampilkan_usulan_di_peta` — **not** in `CHAT_TOOL_DISPATCH`, registered
+    in `CLIENT_ACTION_TOOLS` instead: this is the first "AI can act, not
+    just answer" tool (27 Jul 2026). When the model calls a
+    `CLIENT_ACTION_TOOLS` name, `_run_tool_call` records
+    `{"nama", "argumen"}` into a per-request `actions` list (created fresh
+    inside each `_call_openai_compatible`/`_call_openai_responses`/
+    `_call_gemini`/`_call_claude` — deliberately NOT a module-level global,
+    since FastAPI serves concurrent `/api/chat` requests) instead of
+    dispatching server-side, and feeds the model a synthetic
+    `{"status": "diteruskan_ke_frontend_untuk_dieksekusi"}` result so it
+    still composes a normal closing sentence. `_call_chat` now returns
+    `(text, actions)`; the `/api/chat` route returns both; `chat.js`'s
+    `CHAT_CLIENT_ACTIONS` dispatch table (keys **must** stay in sync with
+    `CLIENT_ACTION_TOOLS`) executes them — currently just
+    `loadUsulanDetail(id)` (draws the route + opens its attribute panel,
+    reusing the same function the "Jelajahi Usulan Inpres" browse panel
+    already uses). Add new UI-facing tools by: adding the tool schema to
+    `CHAT_TOOLS`, adding its name to `CLIENT_ACTION_TOOLS`, and adding a
+    matching entry to `CHAT_CLIENT_ACTIONS` in chat.js — no other provider
+    code needs to change, they all thread `actions` generically.
+  - `tampilkan_layer_batas_administratif_usulan` — second UI-action tool
+    (27 Jul 2026), but a different shape than `tampilkan_usulan_di_peta`:
+    it's a **hybrid**, registered in both `CHAT_TOOL_DISPATCH` (runs
+    server-side first) and `_TOOLS_NEED_ACTIONS_PARAM` (also gets the
+    `actions` list passed in as a kwarg so it can append to it itself).
+    Added because letting the model resolve the map-overlay `(provinsi,
+    kabupaten, layer)` triple itself via `daftar_layer_peta_overlay` before
+    calling a plain client-action tool was exactly the 3-hop chain
+    `analisa_spasial_usulan` already struggles with — this tool takes
+    `(id, level)` where `level ∈ {kecamatan, kabupaten, provinsi}`, resolves
+    the usulan's own provinsi/kabupaten_kota from `usulan_inpres` and
+    matches it against `map_layer_meta` server-side (ILIKE, handles the
+    `KABUPATEN`/`KOTA` prefix stripping the same way
+    `import_batas_administrasi_kecamatan.py`'s `kabupaten_label()` produces
+    it), then appends a **generically-named** `tampilkan_layer_peta_overlay`
+    action (not `tampilkan_layer_batas_administratif_usulan` — the tool name
+    the model calls and the action name the frontend executes are
+    deliberately different here) with the already-resolved, guaranteed-valid
+    triple. `chat.js`'s handler for it just calls the existing
+    `showMapLayer(provinsi, kabupaten, layer)` from maps-overlay.js — same
+    function the overlay tree checkboxes use, works whether or not that
+    panel is currently open. `BATAS PROVINSI` (flat national bucket,
+    `kabupaten=""`, one layer) needs no resolution at all.
+  OpenAI additionally gets `web_search_preview`; the system prompt tells the
+  model whether web search is available.
+  **Analytic mode (28 Sep 2026, see `docs/kajian_chat_analitik_kebutuhan_biaya.md`):**
+  every `jalankan_query_sql` result is stored in full (≤20,000 rows) as a
+  *dataset* by [chat_dataset.py](../chat_dataset.py) on disk under
+  `.cache/chat_dataset/` (not in memory: staging runs 2 uvicorn workers, so
+  a download can land on the other worker), 7-day expiry. The model only sees
+  a 40-row preview plus `dataset_id`. Hybrid tools `tampilkan_tabel` /
+  `buat_grafik` / `tampilkan_di_peta` / `buat_laporan` validate the dataset
+  server-side and emit UI actions that chat.js renders as cards (table,
+  Chart.js chart, `google.maps.Data` layer, Word download). Download routes
+  are `GET /api/chat/dataset/{id}[/geojson|/export?format=xlsx|csv|geojson]`
+  and `/api/chat/file/{id}`. Chat replies are rendered with marked +
+  DOMPurify (CDN), with `renderMarkdownLite` as the fallback. Claude is now
+  **first** in `_chat_providers` (default `claude-opus-5`).
+  **DeepSeek (7 Oct 2026)** is second: OpenAI-compatible
+  (`api.deepseek.com/chat/completions`) via `_call_openai_compatible`, default
+  `deepseek-v4-pro` (`deepseek-flash` is cheaper). Thinking mode is on by
+  default; assistant messages carry `reasoning_content` and the tool loop
+  already sends them back whole. Both models passed the SAR multi-step
+  example that gpt-4o-mini failed while Claude/Grok credit was empty.
+  **Transparent gateway (7 Oct 2026, Tahap 1 of
+  `docs/kajian_agentic_workflow_fitur_ai.md`):**
+  - `_chat_providers()` now returns `(nama, model, fn)`.
+  - `_call_chat` returns `(teks, actions, meta)`. `meta` holds the provider and
+    model that answered, `cadangan` (a provider ahead of it failed) and
+    `gagal_sebelumnya` (short reasons from `_ringkas_alasan`, e.g. "saldo/kredit
+    habis"), plus duration, tokens, tools and SQL. The per-request trace lives
+    in ContextVar `_JEJAK`.
+  - Provider failures are printed to the server log instead of being
+    swallowed. The 502 detail uses the short reasons.
+  - `/api/chat` returns `meta` (without tools/SQL). chat.js shows "dijawab
+    oleh <model>" and a "model cadangan" badge.
+  - Every question is logged to `chat_log` (`scripts/schema_chat_log.sql`),
+    which the app creates on first use. Rows are pruned after 180 days at
+    startup. Logging failures never fail the answer. `chat_log` is blocked
+    from the chat SQL tool, like `users`.
+  - `GET /api/chat/status-provider` (admin; `?paksa=1` bypasses the 5-min
+    cache) pings each provider with a tiny request. In chat.js it's the
+    activity icon in the chat header, shown to admin only.
+  **Guardrails, all motivated by observed gpt-4o-mini failures while the
+  Claude API balance was empty:**
+  (1) a "PETA DATA" cheat-sheet (which table or `map_layers` group holds
+  pelabuhan, bandara, Basarnas, KA, koridor, jalan) because weak models skip
+  the catalog tool and guess. **Since 7 Oct 2026 (Tahap 4a)** it lives in
+  [chat_pengetahuan/](../chat_pengetahuan/), one `*.md` per topic with
+  `kata_kunci` frontmatter. `_pilih_catatan` inserts at most 3 notes whose
+  keywords appear in the question (only titles when none match). For Claude
+  they go outside the cached system block. The folder must be deployed with
+  chat_providers.py, or the model silently loses every note.
+  **Tahap 4b (8 Oct 2026), learning loop:**
+  - `_pengetahuan()` reloads notes when a file changes, so no restart is
+    needed.
+  - Unmatched notes are listed as `judul [nama]`, and the model can fetch one
+    with the tool `baca_catatan_pengetahuan`.
+  - `chat_log` gains `catatan`, `direvisi`, `sql_galat`, plus 👍/👎 from
+    `POST /api/chat/umpan-balik`. Only the asker can rate a row. The answer
+    text is stored only for 👎.
+  - `scripts/belajar_catatan_chat.py` collects failed cases (chat_log +
+    uji_chat `.json`). A DeepSeek agent checks the DB read-only and writes
+    drafts to `chat_pengetahuan/_usulan/` with `status: usulan`, which chat
+    never reads. Evidence SQL is re-run by the script into `.bukti.md`.
+  - A human promotes a draft with `--terima <draf>`, then reruns uji_chat;
+  **Conversation context (8 Oct 2026):**
+  - Each answer gets a `memori` (tool + SQL + 5 preview rows per step, ≤4,000
+    chars, built by `_langkah_ringkas` from `_JEJAK["langkah"]`). `/api/chat`
+    returns it top-level.
+  - chat.js stores it on the message and sends it back as a `<memori>` block
+    for the last 3 answers only. History is capped at 20 messages.
+  - `_call_chat` seeds `_HASIL_TOOL` with those blocks, so reused numbers
+    aren't flagged as a fabricated table. It also strips any `<memori>` the
+    model echoes.
+  - The header button `#chatBaru` starts a new conversation. The
+    conversation is kept per tab in `sessionStorage`.
+  - Context chips (`#chatKonteks`, `chatKonteksBagian`) show what is sent:
+    rute, the opened usulan and active layers. A clicked chip is not sent.
+  - The "Asisten AI" callout (`#chatInfoAi`) shows after **every login**
+    (9 Oct 2026; it used to show once per user per browser).
+    `handleLoginSubmit` sets the `sessionStorage` flag `CHAT_INFO_AI_KUNCI`
+    before its reload, and `chatTampilkanInfoAi` consumes it once. Plain
+    reloads and mode switches don't re-show it. With auth disabled, it shows
+    once per tab.
+  - Chat map results (`state.chatLayers`) are NOT in `state.mapLayers.active`
+    (that drives LOD refetch from `/api/maps/layer`). They join the legend via
+    `chatLayerTampil()` in `updateMapLegend` and the print dialog via
+    `printCollectChat`. A new `tampilkan_di_peta` hides earlier chat layers;
+    before, "10 rute teratas" was drawn on top of every route from the
+    previous answer.
+  (2) `_periksa_tabel_karangan` flags markdown tables whose text cells don't
+  appear in any tool result from that request (a fabricated "Pelabuhan 1 |
+  Lokasi 1" table was observed);
+  (3) `_rapikan_jawaban` strips invented image/link markdown and auto-adds a
+  table card when the model forgets `tampilkan_tabel`;
+  (4) `users` / `psc119_layanan` are blocked in SQL.
+  **Road routing in chat (8 Oct 2026):** hybrid tool `rute_jalan(asal, tujuan[≤5])`.
+  - The server gets road km and minutes (car, no traffic) from the public OSRM demo
+    server (`_OSRM_RUTE`), plus the straight-line distance. Those numbers go to the
+    model.
+  - It emits `tampilkan_rute_jalan`, which carries the OSRM geometry. chat.js
+    `chatTampilkanRuteJalan` draws it with Google Directions (`directionsRequest`,
+    routing.js) and falls back to the OSRM line. So the popup's numbers (Google)
+    can differ slightly from the answer's (OSRM).
+  - The result is a chat layer, so it shows in the legend and print. The card
+    links to Google Maps and OSM directions.
+  - System prompt point 5 no longer says "no routing engine".
+    `_periksa_jawaban` asks for a revision when a route question gets no
+    `tampilkan_rute_jalan`.
+  - Chat points (routes and `tampilkan_di_peta`) use the overlay glyph icons
+    (`chatGlyphTeks` → `POINT_GLYPH_RULES`), picked from the label value, then the
+    label column name, then the title. Points get permanent labels when there are
+    ≤80 of them.
+## Chat attachments (26 Nov 2026, [chat_unggahan.py](../chat_unggahan.py))
+
+Users attach SHP (.zip, or .shp+.dbf+.shx+.prj together), GeoJSON/KML/KMZ/GPKG, Excel/CSV or PDF
+in the chat panel (📎 button or drag & drop; 50 MB per upload).
+- `POST /api/chat/unggah` / `DELETE /api/chat/unggah/{id}`.
+- **Tables and spatial data become real PostgreSQL tables** in schema `unggahan_chat`
+  (`u_<id>[_<n>]`, one per sheet/layer, `geom geometry(Geometry,4326)`, reprojected; Excel lat/lon
+  columns also get `geom`). The model analyses them with the existing `jalankan_query_sql`, so
+  spatial joins with `map_layers`/`usulan_inpres` and table/chart/map/xlsx output come for free.
+- Excel header row = first row of the top 30 that's mostly text, so report title rows are skipped.
+  Column names are simplified; the original header is kept as `asli`.
+- PDF text is stored per page in `.cache/chat_unggahan/<id>.json.gz` and read through the tool
+  `baca_dokumen_lampiran` (page range or keyword search). PyMuPDF is used if installed, else
+  `pypdf` (added to requirements). Scanned PDFs have no text, and that is reported.
+- The registry is `unggahan_chat.daftar`, with the owner = username. chat.js sends only
+  `context.lampiran` ids; app.py `/api/chat` builds `lampiran_pengguna` (columns, sample rows,
+  usage notes) for that user's files only, then calls `chat_providers.atur_lampiran()`.
+- `_cek_akses_unggahan` rejects SQL that touches any `unggahan_chat` name not attached to this
+  conversation, including the registry and `information_schema` lookups. It also rejects
+  dynamic-SQL functions (`query_to_xml`, `table_to_xml`, `dblink`, `set_config`) for every query.
+- Expiry is 7 days (tables dropped on first upload after a restart, PDFs deleted). "Chat baru" and
+  the chip ✕ delete immediately.
+- The DB user needs `CREATE` on the database for the schema. Run `pip install -r requirements.txt`
+  on staging for `pypdf`.
+

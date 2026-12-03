@@ -679,7 +679,7 @@ def main():
     n_koordinat_baru = _isi_koordinat_dari_layer()
 
     print("Menandai pelabuhan dengan koordinat identik (duplikat / salin-tempel di sumber)...")
-    n_kembar = _tandai_koordinat_kembar()
+    _tandai_koordinat_kembar()
 
     # Titik baru bisa menjadi "sehirarki terdekat" bagi pelabuhan LAIN -> jarak dihitung ulang semua.
     # Baris ber-koordinat kembar selalu dihitung ulang: hasil lama (sebelum pengecualian kembar) = 0 km.

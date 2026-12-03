@@ -27,7 +27,6 @@ Usage (venv aktif):
 """
 import argparse
 import io
-import re
 import sys
 import time
 from datetime import date

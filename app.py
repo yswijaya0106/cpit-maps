@@ -2,7 +2,6 @@ import asyncio
 import io
 import json
 import re
-import secrets
 import sys
 import time
 import zipfile
@@ -22,12 +21,11 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import geopandas as gpd
-import pandas as pd
 from pyproj import Geod
 import shapely.wkt
 from shapely.geometry import LineString, Point
@@ -6804,7 +6802,9 @@ def _plain_openai_compatible(url: str, key: str, model: str, system: str, user: 
 
 
 def _plain_claude(key: str, system: str, user: str, max_tokens: int = 2048) -> str:
-    client = anthropic.Anthropic(api_key=key)
+    # Timeout sama dgn provider _plain_* lain (default SDK 600 dtk x 2 retry
+    # bisa menahan worker >10 menit saat API lambat).
+    client = anthropic.Anthropic(api_key=key, timeout=180.0)
     resp = client.messages.create(
         model=CLAUDE_MODEL, max_tokens=max_tokens, system=system,
         messages=[{"role": "user", "content": user}],
@@ -8345,7 +8345,6 @@ _MAP_LAYER_LOD_MIN_TITIK = 50_000
 
 def _map_layer_payload(provinsi: str, kabupaten: str, layer: str, lod: int = 2):
     """(etag, bytes_gzip) payload GeoJSON layer; dibangun dari PostGIS bila belum ada di cache disk."""
-    import gzip
     import hashlib
     if lod not in _MAP_LAYER_LOD_TOLERANSI:
         lod = 2

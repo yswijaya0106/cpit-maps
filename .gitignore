@@ -12,3 +12,5 @@ tmp_exports/
 backups/*.dump
 # cache on-disk (layer peta; dataset & laporan chat analitik)
 .cache/
+.pytest_cache/
+.ruff_cache/

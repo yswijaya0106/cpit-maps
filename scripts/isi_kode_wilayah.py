@@ -251,7 +251,7 @@ def proses(cur, master, cfg, laporan):
     cur.execute(f"UPDATE {t} SET {', '.join(sets)} FROM _kode_tmp x WHERE {' AND '.join(on)}")
     for lv, kol in out.items():
         cur.execute(f"CREATE INDEX IF NOT EXISTS idx_{t}_{kol} ON {t} ({kol})")
-    cur.execute(f"SELECT count(*) n, " + ", ".join(f"count({kol}) {kol}" for kol in out.values()) + f" FROM {t}")
+    cur.execute("SELECT count(*) n, " + ", ".join(f"count({kol}) {kol}" for kol in out.values()) + f" FROM {t}")
     r = cur.fetchone()
     return {"baris": r["n"], **{kol: r[kol] for kol in out.values()}}
 

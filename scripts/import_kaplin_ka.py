@@ -34,7 +34,6 @@ import argparse
 import heapq
 import io
 import math
-import re
 import sys
 from pathlib import Path
 
@@ -416,7 +415,6 @@ def gabung_agregat(fitur, fitur_utama, xy):
         coords, cur = [], kp[0]
         for k in rantai:
             g = list(geo[k][0].coords)
-            (x0, y0), (x1, y1) = g[0], g[-1]
             asal = cur == k[0]
             g = g if asal else g[::-1]
             coords += g if not coords else g[1:]

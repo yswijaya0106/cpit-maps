@@ -15,7 +15,6 @@ Usage (venv aktif):
 import difflib
 import os
 import re
-import sys
 from pathlib import Path
 
 import geopandas as gpd

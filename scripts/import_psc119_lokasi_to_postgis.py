@@ -47,7 +47,7 @@ import openpyxl  # noqa: E402
 from psycopg.types.json import Json  # noqa: E402
 
 from db import db_cursor as pg_cursor  # noqa: E402
-from wilayah_cocok import PencocokKabupaten, kunci_provinsi  # noqa: E402
+from wilayah_cocok import PencocokKabupaten  # noqa: E402
 
 XLSX_PATH = REPO_ROOT / "docs" / "Konektivitas" / "8. KESELAMATAN" / "Data Lokasi PSC 119.xlsx"
 PROVINSI_BUCKET = "KESELAMATAN"

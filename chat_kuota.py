@@ -111,10 +111,8 @@ _SERENTAK: dict = {}
 _KUNCI = threading.Lock()
 
 
-@contextmanager
-def slot_serentak(pengguna: str):
-    """Batasi pertanyaan yg sedang diproses bersamaan per pengguna (per proses
-    worker -- cukup utk mencegah satu tab memborong worker)."""
+def ambil_slot(pengguna: str) -> None:
+    """Ambil satu slot pertanyaan serentak (429 bila penuh). WAJIB dipasangkan lepas_slot."""
     maks = batas_serentak()
     with _KUNCI:
         n = _SERENTAK.get(pengguna, 0)
@@ -122,12 +120,23 @@ def slot_serentak(pengguna: str):
             raise HTTPException(429, f"Masih ada {n} pertanyaan Anda yang sedang diproses. "
                                      "Tunggu jawabannya selesai dulu.")
         _SERENTAK[pengguna] = n + 1
+
+
+def lepas_slot(pengguna: str) -> None:
+    with _KUNCI:
+        sisa = _SERENTAK.get(pengguna, 1) - 1
+        if sisa > 0:
+            _SERENTAK[pengguna] = sisa
+        else:
+            _SERENTAK.pop(pengguna, None)
+
+
+@contextmanager
+def slot_serentak(pengguna: str):
+    """Batasi pertanyaan yg sedang diproses bersamaan per pengguna (per proses
+    worker -- cukup utk mencegah satu tab memborong worker)."""
+    ambil_slot(pengguna)
     try:
         yield
     finally:
-        with _KUNCI:
-            sisa = _SERENTAK.get(pengguna, 1) - 1
-            if sisa > 0:
-                _SERENTAK[pengguna] = sisa
-            else:
-                _SERENTAK.pop(pengguna, None)
+        lepas_slot(pengguna)

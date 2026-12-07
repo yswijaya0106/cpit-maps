@@ -254,7 +254,8 @@ function chatExportLinks(id, berlokasi) {
   const base = `/api/chat/dataset/${encodeURIComponent(id)}/export?format=`;
   return `<a class="chat-dl" href="${base}xlsx"><i class="bi bi-file-earmark-excel"></i> Excel</a>
     <a class="chat-dl" href="${base}csv"><i class="bi bi-filetype-csv"></i> CSV</a>
-    ${berlokasi ? `<a class="chat-dl" href="${base}geojson"><i class="bi bi-geo-alt"></i> GeoJSON</a>` : ""}`;
+    ${berlokasi ? `<a class="chat-dl" href="${base}geojson"><i class="bi bi-geo-alt"></i> GeoJSON</a>
+      <a class="chat-dl" href="${base}shp"><i class="bi bi-file-earmark-zip"></i> SHP</a>` : ""}`;
 }
 
 /* ---------- Kartu hasil di dalam pesan ---------- */
@@ -309,9 +310,9 @@ function chatCardHtml(action, msgIdx, actIdx) {
     const fmt = a.format || "docx";
     const jenis = { docx: ["bi-file-earmark-word", "Word"], pdf: ["bi-file-earmark-pdf", "PDF"],
       md: ["bi-markdown", "Markdown"], png: ["bi-file-earmark-image", "PNG"],
-      xlsx: ["bi-file-earmark-excel", "Excel"] }[fmt] || ["bi-file-earmark", fmt.toUpperCase()];
+      xlsx: ["bi-file-earmark-excel", "Excel"], zip: ["bi-file-earmark-zip", "SHP (zip)"] }[fmt] || ["bi-file-earmark", fmt.toUpperCase()];
     const url = `/api/chat/file/${encodeURIComponent(a.file_id)}`;
-    const ket = [a.lembar ? `${a.lembar} lembar` : "", a.lampiran ? `${a.lampiran} lampiran tabel` : "",
+    const ket = [a.layer ? `${a.layer} layer` : "", a.lembar ? `${a.lembar} lembar` : "", a.lampiran ? `${a.lampiran} lampiran tabel` : "",
       a.grafik ? `${a.grafik} grafik` : ""].filter(Boolean).join(" · ");
     const pratinjau = fmt === "png"
       ? `<div class="chat-card-body"><img src="${url}?inline=1" alt="${escapeHtml(a.judul || "Grafik")}" style="max-width:100%;height:auto;display:block" loading="lazy"></div>`
@@ -619,7 +620,8 @@ function renderChatMessages() {
     return `<div class="chat-msg chat-msg-assistant"><div class="chat-md">${renderMarkdown(m.text)}</div>${cards}${chatDataListHtml(actions)}${contoh}${chatMetaHtml(m.meta, i)}</div>`;
   }).join("");
   if (state.chat.busy) {
-    listEl.innerHTML += `<div class="chat-msg chat-msg-assistant chat-msg-loading"><span class="chat-spinner"></span> Menganalisis data… analisis besar bisa perlu 1–2 menit.</div>`;
+    listEl.innerHTML += `<div class="chat-msg chat-msg-assistant chat-msg-loading">${chatProgresHtml()}</div>`;
+    chatPasangHentikan(listEl);
   }
   chatHydrateCards(listEl);
   listEl.querySelectorAll(".chat-example").forEach((b) => { b.onclick = () => sendChatMessage(b.textContent); });
@@ -738,6 +740,129 @@ function chatMuat() {
   } catch (e) { return null; }
 }
 
+/* ---------- Tugas latar (chat_tugas.py) ----------
+   Pertanyaan dikirim ke POST /api/chat/tugas (kembali seketika), lalu status
+   ditanyakan tiap ~1 dtk: langkah yg sedang berjalan tampil di balon "memuat",
+   tombol Hentikan membatalkan tugas. Id tugas disimpan per tab supaya jawaban
+   tetap diterima setelah halaman dimuat ulang. */
+const CHAT_TUGAS_KUNCI = "chatTugasAktif";
+
+async function chatGalatRespons(res) {
+  let detail = "";
+  try { detail = (await res.json()).detail || ""; } catch (_) { /* bukan JSON */ }
+  const err = new Error(detail || `HTTP ${res.status}`);
+  err.status = res.status;
+  err.dariServer = Boolean(detail);
+  return err;
+}
+
+function chatProgresHtml() {
+  const t = state.chat.tugas;
+  const langkah = (t?.langkah || []).slice(-6);
+  const detik = t?.detik ? ` · ${Math.round(t.detik)} dtk` : "";
+  const daftar = langkah.map((l, i) => {
+    const aktif = i === langkah.length - 1;
+    return `<li class="${aktif ? "aktif" : "selesai"}">${aktif ? '<span class="chat-spinner"></span>' : '<i class="bi bi-check2"></i>'} ${escapeHtml(l.teks)}</li>`;
+  }).join("");
+  const tombol = t?.id
+    ? `<button type="button" class="chat-dl chat-hentikan"${t.menghentikan ? " disabled" : ""}><i class="bi bi-stop-circle"></i> ${t.menghentikan ? "Menghentikan…" : "Hentikan"}</button>`
+    : "";
+  return `<div class="chat-progres-kepala">${langkah.length ? "" : '<span class="chat-spinner"></span> '}Menganalisis data${detik}… ${tombol}</div>`
+    + (daftar ? `<ul class="chat-progres">${daftar}</ul>` : "");
+}
+
+function chatPasangHentikan(root) {
+  const b = root.querySelector(".chat-hentikan");
+  if (!b) return;
+  b.onclick = async () => {
+    const t = state.chat.tugas;
+    if (!t?.id || t.menghentikan) return;
+    t.menghentikan = true;
+    chatRenderProgres();
+    try { await fetch(`/api/chat/tugas/${encodeURIComponent(t.id)}/batal`, { method: "POST" }); } catch (_) { /* polling tetap jalan */ }
+  };
+}
+
+// Perbarui balon "memuat" saja (render ulang penuh akan menghancurkan grafik di pesan lain).
+function chatRenderProgres() {
+  const el = document.querySelector("#chatMessages .chat-msg-loading");
+  if (!el) return;
+  el.innerHTML = chatProgresHtml();
+  chatPasangHentikan(el);
+  const list = document.getElementById("chatMessages");
+  if (list) list.scrollTop = list.scrollHeight;
+}
+
+async function chatTungguTugas(tugasId) {
+  state.chat.tugas = { id: tugasId, langkah: [], detik: 0 };
+  try { sessionStorage.setItem(CHAT_TUGAS_KUNCI, tugasId); } catch (_) { /* abaikan */ }
+  let sejak = 0;
+  let gagalJaringan = 0;
+  try {
+    for (;;) {
+      await new Promise((r) => setTimeout(r, sejak === 0 ? 600 : 1000));
+      let res;
+      try {
+        res = await fetch(`/api/chat/tugas/${encodeURIComponent(tugasId)}?sejak=${sejak}`);
+      } catch (e) {
+        if (++gagalJaringan > 15) throw new Error("Koneksi terputus saat menunggu jawaban.");
+        continue;
+      }
+      if (!res.ok) throw await chatGalatRespons(res);
+      gagalJaringan = 0;
+      const st = await res.json();
+      state.chat.tugas.langkah.push(...(st.langkah || []));
+      state.chat.tugas.detik = st.detik;
+      sejak = st.jumlah_langkah;
+      chatRenderProgres();
+      if (st.status === "selesai") return st.hasil;
+      if (st.status !== "berjalan") {
+        const err = new Error(st.galat?.detail || "Gagal menyusun jawaban");
+        err.status = st.galat?.kode;
+        err.dariServer = Boolean(st.galat?.detail);
+        throw err;
+      }
+    }
+  } finally {
+    state.chat.tugas = null;
+    try { sessionStorage.removeItem(CHAT_TUGAS_KUNCI); } catch (_) { /* abaikan */ }
+  }
+}
+
+function chatTerimaJawaban(data) {
+  state.chat.messages.push({ role: "assistant", text: data.reply, actions: data.actions || [], meta: data.meta, memori: data.memori || "" });
+  (data.actions || []).forEach(runChatAction);
+}
+
+function chatTampilkanGalat(err) {
+  console.error(err);
+  const detail = String(err.message || "");
+  let text;
+  if (err.status === 499) text = "Dihentikan. Kirim pertanyaan baru kapan saja.";
+  else if (detail.startsWith("Semua provider LLM gagal")) text = `Maaf, asisten sedang tidak tersedia. ${detail}`;
+  else if (err.dariServer) text = detail; // kuota habis, batas per pertanyaan, server dimulai ulang, ...
+  else text = "Maaf, terjadi kesalahan saat menghubungi asisten. Coba lagi.";
+  state.chat.messages.push({ role: "assistant", lokal: true, text });
+}
+
+// Dipanggil saat panel dibuka setelah reload: tugas yg masih berjalan di server tetap ditunggu.
+async function chatLanjutkanTugas() {
+  let tugasId = null;
+  try { tugasId = sessionStorage.getItem(CHAT_TUGAS_KUNCI); } catch (_) { /* abaikan */ }
+  if (!tugasId || state.chat.busy) return;
+  state.chat.busy = true;
+  renderChatMessages();
+  try {
+    chatTerimaJawaban(await chatTungguTugas(tugasId));
+  } catch (err) {
+    if (err.status !== 404) chatTampilkanGalat(err);
+  } finally {
+    state.chat.busy = false;
+    renderChatMessages();
+    chatSimpan();
+  }
+}
+
 async function sendChatMessage(text) {
   if (!text.trim() || state.chat.busy) return;
 
@@ -748,30 +873,20 @@ async function sendChatMessage(text) {
     ...(baru.length ? { lampiran: baru.map((l) => l.nama_file), lampiranId: baru.map((l) => l.file_id) } : {}) });
   state.chat.busy = true;
   renderChatMessages();
+  chatSimpan(); // pertanyaan tersimpan dulu: jawaban yg dilanjutkan setelah reload tetap punya pertanyaannya
 
   try {
-    const res = await fetch("/api/chat", {
+    const res = await fetch("/api/chat/tugas", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ messages: chatHistoryPayload(), context: buildChatContext() }),
     });
-    if (!res.ok) {
-      let detail = "";
-      try { detail = (await res.json()).detail || ""; } catch (_) { /* bukan JSON */ }
-      throw new Error(detail || `HTTP ${res.status}`);
-    }
-    const data = await res.json();
-    state.chat.messages.push({ role: "assistant", text: data.reply, actions: data.actions || [], meta: data.meta, memori: data.memori || "" });
-    (data.actions || []).forEach(runChatAction);
+    if (!res.ok) throw await chatGalatRespons(res);
+    const { tugas_id: tugasId } = await res.json();
+    const data = await chatTungguTugas(tugasId);
+    chatTerimaJawaban(data);
   } catch (err) {
-    console.error(err);
-    const detail = String(err.message || "");
-    state.chat.messages.push({
-      role: "assistant", lokal: true,
-      text: detail.startsWith("Semua provider LLM gagal")
-        ? `Maaf, asisten sedang tidak tersedia. ${detail}`
-        : "Maaf, terjadi kesalahan saat menghubungi asisten. Coba lagi.",
-    });
+    chatTampilkanGalat(err);
   } finally {
     state.chat.busy = false;
     renderChatMessages();
@@ -1036,6 +1151,7 @@ function bindChatPanel() {
   } else {
     resetChat({ pertahankanLampiran: true }); // lampiran yg diunggah sebelum reload tetap dipakai
   }
+  chatLanjutkanTugas();
 }
 
 /* ---------- Hint Asisten AI: tiap kali selesai login ----------

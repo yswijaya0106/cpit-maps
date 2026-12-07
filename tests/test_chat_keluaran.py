@@ -198,3 +198,73 @@ def test_periksa_minta_pdf():
     # gambar grafik PNG memenuhi permintaan grafik
     png = [{"nama": "unduh_berkas", "argumen": {"format": "png"}}]
     assert cp._periksa_jawaban("buat grafik usulan per provinsi", "Ini grafiknya.", png, jejak) is None
+
+
+# ---------- Shapefile ----------
+
+def _baca_zip(isi: bytes, tmp_path):
+    import zipfile
+
+    import geopandas as gpd
+    d = tmp_path / "unzip"
+    zipfile.ZipFile(io.BytesIO(isi)).extractall(d)
+    return d, {p.stem: gpd.read_file(p) for p in d.glob("*.shp")}
+
+
+def test_shp_titik_dari_lat_lon(penyimpanan, tmp_path):
+    ds = chat_dataset.muat(_id(chat_dataset.simpan(
+        ["nama_pelabuhan_lengkap", "lat", "lon", "kapasitas"],
+        [["Belawan", 3.78, 98.69, 1200], ["Kuala Tanjung", 3.36, 99.46, None], ["Tanpa lokasi", None, None, 5]],
+        judul="Pelabuhan Sumut", sql="SELECT ... FROM pelabuhan")))
+    d, layer = _baca_zip(k.buat_shp_zip("Pelabuhan", [(ds, "pelabuhan sumut")]), tmp_path)
+    assert set(layer) == {"pelabuhan_sumut"}
+    gdf = layer["pelabuhan_sumut"]
+    assert len(gdf) == 2 and gdf.crs.to_epsg() == 4326 and set(gdf.geom_type) == {"Point"}
+    assert "NAMA_PELAB" in gdf.columns and list(gdf["KAPASITAS"].fillna(-1)) == [1200, -1]
+    for ext in ("shx", "dbf", "prj", "cpg"):
+        assert (d / f"pelabuhan_sumut.{ext}").exists()
+    kamus = (d / "KAMUS_KOLOM.txt").read_text(encoding="utf-8")
+    assert "NAMA_PELAB = nama_pelabuhan_lengkap" in kamus and "1 baris tanpa lokasi" in kamus
+    assert "SELECT ... FROM pelabuhan" in kamus and "draf analisis AI" in kamus
+
+
+def test_shp_geometri_campuran_dipecah(penyimpanan, tmp_path):
+    rows = [["A", '{"type":"Point","coordinates":[98.6,3.5]}'],
+            ["B", '{"type":"LineString","coordinates":[[98.6,3.5],[98.7,3.6]]}'],
+            ["C", '{"type":"Polygon","coordinates":[[[98,3],[99,3],[99,4],[98,3]]]}'],
+            ["D", '{"type":"GeometryCollection","geometries":[]}']]
+    ds = chat_dataset.muat(_id(chat_dataset.simpan(["nama", "geojson"], rows, judul="Campuran")))
+    d, layer = _baca_zip(k.buat_shp_zip("Campur", [(ds, "campur")]), tmp_path)
+    assert set(layer) == {"campur_titik", "campur_garis", "campur_poligon"}
+    assert all(len(g) == 1 and "GEOJSON" not in g.columns for g in layer.values())
+    assert "1 fitur dilewati" in (d / "KAMUS_KOLOM.txt").read_text(encoding="utf-8")
+
+
+def test_shp_tanpa_lokasi_ditolak(penyimpanan):
+    ds = chat_dataset.muat(_id(_ds_provinsi()))
+    with pytest.raises(ValueError):
+        k.buat_shp_zip("x", [(ds, "x")])
+    actions = []
+    h = cp._tool_buat_shp("x", [{"dataset_id": ds["id"]}], actions=actions)
+    assert "ST_AsGeoJSON" in h["error"] and actions == []
+
+
+def test_tool_shp_multi_layer(penyimpanan, tmp_path):
+    a = _id(chat_dataset.simpan(["n", "lat", "lon"], [["x", 3.5, 98.6]], judul="Layer A"))
+    b = _id(chat_dataset.simpan(["n", "lat", "lon"], [["y", 2.5, 99.1]], judul="Layer A"))
+    actions = []
+    h = cp._tool_buat_shp("Dua layer", [{"dataset_id": a, "nama": "titik"}, {"dataset_id": b, "nama": "titik"}],
+                          actions=actions)
+    assert h["format"] == "zip" and h["layer"] == 2 and actions[-1]["nama"] == "unduh_berkas"
+    konten, nama, mime = chat_dataset.muat_file(h["file_id"])
+    assert mime == "application/zip" and nama.endswith(".zip")
+    _, layer = _baca_zip(konten, tmp_path)
+    assert set(layer) == {"titik", "titik_2"}  # nama layer kembar tidak saling menimpa
+
+
+def test_periksa_minta_shp():
+    jejak = {"tools": ["jalankan_query_sql"], "hasil": []}
+    assert "buat_shp" in cp._periksa_jawaban("ekspor pelabuhan sumut ke shp", "Berikut datanya.", [], jejak)
+    shp = [{"nama": "unduh_berkas", "argumen": {"format": "zip"}}]
+    assert cp._periksa_jawaban("ekspor pelabuhan sumut ke shp", "Berikut datanya.", shp, jejak) is None
+    assert cp._periksa_jawaban("analisis shp yang saya lampirkan", "Isinya 12 poligon.", [], jejak) is None

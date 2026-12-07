@@ -426,6 +426,7 @@ MIME_BERKAS = {
     "md": "text/markdown; charset=utf-8",
     "png": "image/png",
     "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "zip": "application/zip",  # shapefile (chat_keluaran.buat_shp_zip)
 }
 
 

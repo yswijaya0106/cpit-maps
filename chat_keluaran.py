@@ -445,3 +445,98 @@ def buat_excel(judul: str, lembar: List[tuple], grafik: Optional[List[tuple]] = 
     out = io.BytesIO()
     wb.save(out)
     return out.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# Shapefile (zip) dari dataset berlokasi
+# ---------------------------------------------------------------------------
+
+# SHP hanya boleh SATU jenis geometri per berkas -> dataset campuran dipecah per jenis
+# (bukan dibuang), masing-masing jadi .shp sendiri di dalam zip yang sama.
+_JENIS_SHP = {"Point": "titik", "MultiPoint": "titik", "LineString": "garis", "MultiLineString": "garis",
+              "Polygon": "poligon", "MultiPolygon": "poligon"}
+
+
+def _nilai_dbf(v):
+    if v is None or isinstance(v, (int, float)) and not isinstance(v, bool):
+        return v
+    if isinstance(v, (dict, list)):
+        import json
+        v = json.dumps(v, ensure_ascii=False)
+    return str(v)[:254]  # batas panjang teks DBF
+
+
+def _nama_aman(teks: str, cadangan: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_]+", "_", str(teks or "")).strip("_")[:50] or cadangan
+
+
+def buat_shp_zip(judul: str, layer: List[tuple]) -> bytes:
+    """layer = [(dataset, nama_layer)] -> zip berisi .shp/.shx/.dbf/.prj/.cpg per layer (dan
+    per jenis geometri bila campuran) + KAMUS_KOLOM.txt (nama kolom DBF -> nama asli, SQL).
+    ValueError bila tidak ada satu pun fitur berlokasi."""
+    import tempfile
+    import zipfile
+    from pathlib import Path
+
+    import geopandas as gpd
+    import shapely
+    from shapely.geometry import shape
+
+    from shp_kolom import shp_nama_kolom_aman
+
+    kamus = [f"Berkas: {judul or 'Hasil analisis'}", f"Dibuat: {datetime.now():%d-%m-%Y %H:%M}",
+             "Sumber: Asisten The Next - SiJalan — query read-only ke database aplikasi.",
+             "Catatan: draf analisis AI — verifikasi sebelum dipakai resmi. Koordinat WGS84 (EPSG:4326).", ""]
+    dipakai: set = set()
+    total = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        for ds, nama in layer:
+            fc = chat_dataset.ke_geojson(ds)
+            dasar = _nama_aman(nama or ds["judul"], "layer")
+            while dasar.lower() in dipakai:
+                dasar += "_2"
+            dipakai.add(dasar.lower())
+            kolom = [c for c in ds["columns"] if c != fc["kolom_geometri"]]
+            peta = shp_nama_kolom_aman(kolom)
+            numerik = {c: all(isinstance(f["properties"].get(c), (int, float)) and not isinstance(
+                f["properties"].get(c), bool) for f in fc["features"] if f["properties"].get(c) is not None)
+                for c in kolom}
+            kelompok: Dict[str, list] = {}
+            dilewati = 0
+            for f in fc["features"]:
+                jenis = _JENIS_SHP.get(f["geometry"].get("type"))
+                if not jenis:
+                    dilewati += 1  # GeometryCollection dsb. tidak didukung format SHP
+                    continue
+                rec = {peta[c]: (_nilai_dbf(f["properties"].get(c)) if numerik[c]
+                                 else (None if f["properties"].get(c) is None else
+                                       str(_nilai_dbf(f["properties"].get(c)))))
+                       for c in kolom if c in f["properties"]}
+                rec["geometry"] = shapely.force_2d(shape(f["geometry"]))
+                kelompok.setdefault(jenis, []).append(rec)
+            berkas = []
+            for jenis, recs in kelompok.items():
+                nama_berkas = dasar if len(kelompok) == 1 else f"{dasar}_{jenis}"
+                gdf = gpd.GeoDataFrame(recs, geometry="geometry", crs="EPSG:4326")
+                gdf.to_file(Path(tmp) / f"{nama_berkas}.shp", driver="ESRI Shapefile", engine="pyogrio",
+                            encoding="utf-8")
+                berkas.append(f"{nama_berkas}.shp ({len(recs)} fitur {jenis})")
+                total += len(recs)
+            kamus += [f"== {ds['judul']} ==", "Berkas: " + (", ".join(berkas) or "(tidak ada fitur berlokasi)")]
+            if dilewati:
+                kamus.append(f"{dilewati} fitur dilewati (jenis geometri tidak didukung SHP)")
+            tanpa_lokasi = len(ds["rows"]) - len(fc["features"])
+            if tanpa_lokasi:
+                kamus.append(f"{tanpa_lokasi} baris tanpa lokasi tidak ikut")
+            kamus += ["Kolom (nama SHP = nama asli):"] + [f"  {peta[c]} = {c}" for c in kolom]
+            if ds.get("sql"):
+                kamus += ["Query SQL:", ds["sql"].strip()]
+            kamus.append("")
+        if not total:
+            raise ValueError("Tidak ada fitur berlokasi: dataset perlu kolom GeoJSON (ST_AsGeoJSON(geom)) atau lat/lon")
+        (Path(tmp) / "KAMUS_KOLOM.txt").write_text("\n".join(kamus), encoding="utf-8")
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+            for f in sorted(Path(tmp).iterdir()):
+                zf.write(f, arcname=f.name)
+    return out.getvalue()

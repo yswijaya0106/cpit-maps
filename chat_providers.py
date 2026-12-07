@@ -98,7 +98,7 @@ Klasifikasi jalan OSM adalah perkiraan, bukan data resmi PUPR.
 MODE ANALITIK (untuk permintaan analisis/laporan lintas data):
 1. Pahami dulu datanya: panggil daftar_tabel_database (tanpa argumen = katalog tabel + kelompok layer peta) lalu daftar_tabel_database(tabel=...) untuk kolom tabel yang akan dipakai. Jangan menebak nama tabel/kolom.
 2. Layer peta tersimpan di tabel map_layers(provinsi, kabupaten, layer, attrs JSONB, geom geometry 4326). "provinsi" di tabel ini adalah KELOMPOK layer (mis. 'KERETA API', 'BASARNAS', 'BANDARA', 'PELABUHAN', 'PETA KORIDOR', 'JALAN NASIONAL', 'KAPASITAS LINTAS KA', atau nama provinsi utk layer RBI per kabupaten); atribut fitur ada di attrs (akses attrs->>'NAMA KOLOM'). Analisis spasial dikerjakan LANGSUNG dengan PostGIS di jalankan_query_sql: jarak meter pakai geom::geography (ST_Distance, ST_DWithin), terdekat pakai ORDER BY a.geom <-> b.geom LIMIT n (LATERAL JOIN), cakupan pakai ST_Intersects/ST_Contains. Sertakan ST_AsGeoJSON(geom) AS geojson (atau kolom lat/lon) SEJAK QUERY PERTAMA bila pengguna menyebut peta/lokasi, supaya dataset yang sama bisa langsung ditampilkan di peta.
-3. Setiap jalankan_query_sql menyimpan hasil LENGKAP sebagai dataset (dataset_id) di server; Anda hanya menerima pratinjau. Untuk hasil utama yang disajikan ke pengguna, WAJIB panggil tampilkan_tabel(dataset_id) supaya pengguna bisa melihat & mengunduh (Excel/CSV/GeoJSON). Pakai buat_grafik untuk perbandingan/tren, tampilkan_di_peta untuk hasil berlokasi, dan buat_laporan bila pengguna minta laporan/dokumen (format docx/pdf/md, bisa menyertakan grafik). Bila pengguna minta berkas lain: buat_excel (Excel beberapa lembar, mis. satu lembar per tabel) dan buat_gambar_grafik (gambar PNG grafik untuk ditempel ke slide/dokumen). Angka di berkas selalu diambil dari dataset, jadi jalankan query dulu.
+3. Setiap jalankan_query_sql menyimpan hasil LENGKAP sebagai dataset (dataset_id) di server; Anda hanya menerima pratinjau. Untuk hasil utama yang disajikan ke pengguna, WAJIB panggil tampilkan_tabel(dataset_id) supaya pengguna bisa melihat & mengunduh (Excel/CSV/GeoJSON). Pakai buat_grafik untuk perbandingan/tren, tampilkan_di_peta untuk hasil berlokasi, dan buat_laporan bila pengguna minta laporan/dokumen (format docx/pdf/md, bisa menyertakan grafik). Bila pengguna minta berkas lain: buat_excel (Excel beberapa lembar, mis. satu lembar per tabel), buat_shp (Shapefile utk GIS dari dataset berlokasi) dan buat_gambar_grafik (gambar PNG grafik untuk ditempel ke slide/dokumen). Angka di berkas selalu diambil dari dataset, jadi jalankan query dulu.
 4. Jawaban akhir dalam MARKDOWN: judul singkat (##), ringkasan temuan utama berupa poin, tabel markdown ringkas (maks ~10 baris; tabel lengkap lewat tampilkan_tabel), lalu bagian "Catatan data" berisi keterbatasan/asumsi. Semua angka HARUS berasal dari hasil tool — jangan mengarang.
 5. RUTE JALAN: untuk rute/jarak tempuh/waktu tempuh antar titik (mis. bandara -> pelabuhan), ambil koordinatnya dulu lalu panggil rute_jalan(asal, tujuan) -- rute jalan sungguhan (OSRM/OpenStreetMap utk angka, Google Directions utk gambar di peta, berlabel). Sebut jarak garis lurus DAN jarak jalan bila keduanya ada; "terdekat" menurut garis lurus belum tentu terdekat menurut jalan. Batas kemampuan: TIDAK ada data lalu lintas/kemacetan real-time (waktu tempuh = tanpa macet). Untuk kepadatan/kondisi pakai data yang ADA: jarak garis lurus (PostGIS), VCR/LHR ruas nasional (bps_lhr_ruas_nasional), kondisi IRI (iri_ruas_nasional), utilisasi kapasitas lintas KA (layer 'KAPASITAS LINTAS KA'), wilayah tanggung jawab Kantor SAR (layer 'WILAYAH TANGGUNG JAWAB SAR' di kelompok 'BASARNAS'), koridor terdekat simpul (koridor_simpul_terdekat).
 6. Query berat: batasi dengan filter wilayah bila memungkinkan; hasil disimpan maks 20.000 baris.
@@ -514,6 +514,29 @@ CHAT_TOOLS += [
     {
         "type": "function",
         "function": {
+            "name": "buat_shp",
+            "description": (
+                "Membuat Shapefile (zip: .shp/.shx/.dbf/.prj/.cpg + KAMUS_KOLOM.txt) dari dataset berlokasi, "
+                "satu layer per dataset. Dataset harus punya kolom GeoJSON (ST_AsGeoJSON(geom) AS geojson) atau "
+                "lat/lon. Pakai bila pengguna minta SHP/shapefile/data GIS (ArcGIS/QGIS)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "judul": {"type": "string"},
+                    "layer": {"type": "array", "description": "Maks 10 layer", "items": {
+                        "type": "object",
+                        "properties": {"dataset_id": {"type": "string"},
+                                       "nama": {"type": "string", "description": "Nama berkas layer"}},
+                        "required": ["dataset_id"]}},
+                },
+                "required": ["judul", "layer"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "buat_excel",
             "description": (
                 "Membuat berkas Excel berisi BEBERAPA lembar (satu dataset per lembar) + lembar Metode berisi "
@@ -551,7 +574,7 @@ CLIENT_ACTION_TOOLS = {"tampilkan_usulan_di_peta"}
 _TOOLS_NEED_ACTIONS_PARAM = {
     "tampilkan_layer_batas_administratif_usulan", "jalankan_query_sql",
     "tampilkan_tabel", "buat_grafik", "tampilkan_di_peta", "buat_laporan", "analisis_kabupaten", "rute_jalan",
-    "buat_gambar_grafik", "buat_excel",
+    "buat_gambar_grafik", "buat_excel", "buat_shp",
 }
 
 # Pengguna yg sedang chat (dicatat di dataset/laporan). ContextVar, bukan
@@ -691,7 +714,7 @@ def _jejak_baru() -> dict:
 # balik di riwayat sebagai blok <memori> (lihat chatHistoryPayload di chat.js).
 _TOOLS_TANPA_MEMORI = {"daftar_tabel_database", "baca_catatan_pengetahuan", "tampilkan_tabel", "buat_grafik",
                        "tampilkan_di_peta", "buat_laporan", "daftar_layer_peta_overlay", "buat_gambar_grafik",
-                       "buat_excel"}
+                       "buat_excel", "buat_shp"}
 _MAKS_MEMORI = 4000
 _POLA_MEMORI = re.compile(r"<memori>(.*?)</memori>", re.DOTALL)
 
@@ -749,7 +772,51 @@ class _BatasPertanyaan(RuntimeError):
     sekarang' -- _call_chat TIDAK mencoba provider lain (akan sama-sama habis)."""
 
 
+class _Dibatalkan(RuntimeError):
+    """Pengguna menekan Hentikan (chat_tugas.batalkan) -> berhenti, tanpa provider lain."""
+
+
+# Tugas latar (chat_tugas.py): laporan langkah ke browser & pemeriksaan tombol Hentikan.
+# None (mis. POST /api/chat sinkron, uji_chat) -> tidak ada laporan/pembatalan.
+_PROGRES = contextvars.ContextVar("chat_progres", default=None)
+_CEK_BATAL = contextvars.ContextVar("chat_cek_batal", default=None)
+_LABEL_TOOL = {
+    "jalankan_query_sql": "Menjalankan query database",
+    "daftar_tabel_database": "Melihat katalog tabel database",
+    "cari_usulan_inpres": "Mencari usulan Inpres",
+    "detail_usulan_inpres": "Membaca detail usulan",
+    "analisa_geometri_kml_usulan": "Menganalisis geometri KML usulan",
+    "analisa_spasial_usulan": "Menganalisis spasial usulan",
+    "hitung_skor_ijd_usulan": "Menghitung skor IJD",
+    "daftar_layer_peta_overlay": "Melihat daftar layer peta",
+    "baca_catatan_pengetahuan": "Membaca catatan pengetahuan",
+    "analisis_kabupaten": "Menganalisis kabupaten/kota",
+    "rute_jalan": "Menghitung rute jalan",
+    "tampilkan_tabel": "Menyiapkan tabel",
+    "buat_grafik": "Membuat grafik",
+    "tampilkan_di_peta": "Menyiapkan layer peta",
+    "buat_laporan": "Menyusun laporan",
+    "buat_gambar_grafik": "Menggambar grafik",
+    "buat_excel": "Menyusun berkas Excel",
+    "buat_shp": "Menyusun Shapefile",
+    "web_search": "Mencari di internet",
+    "web_fetch": "Membaca halaman web",
+}
+
+
+def _lapor(teks: str) -> None:
+    fn = _PROGRES.get()
+    if fn is not None:
+        try:
+            fn(teks)
+        except Exception as e:  # laporan gagal tulis tidak boleh menggagalkan jawaban
+            print(f"  [chat] laporan langkah gagal: {e}")
+
+
 def _batas_habis() -> Optional[str]:
+    cek = _CEK_BATAL.get()
+    if cek is not None and cek():
+        raise _Dibatalkan("dihentikan pengguna")
     mulai = _MULAI.get()
     batas_detik = chat_kuota.batas_detik_pertanyaan()
     if mulai is not None and batas_detik > 0 and time.time() - mulai > batas_detik:
@@ -1331,6 +1398,33 @@ def _tool_buat_excel(judul=None, lembar=None, grafik=None, catatan=None, actions
     return {"status": "berkas Excel siap diunduh dari chat", **hasil}
 
 
+def _tool_buat_shp(judul=None, layer=None, actions=None) -> dict:
+    daftar = [layer] if isinstance(layer, (dict, str)) else list(layer or [])
+    if not daftar:
+        return {"error": "layer kosong -- isi [{dataset_id, nama}] (satu dataset berlokasi per layer)"}
+    if len(daftar) > _MAKS_LEMBAR:
+        return {"error": f"Maksimal {_MAKS_LEMBAR} layer per berkas"}
+    isi = []
+    for n, item in enumerate(daftar, start=1):
+        item = {"dataset_id": item} if isinstance(item, str) else (item or {})
+        ds, err = _dataset_atau_error(item.get("dataset_id"))
+        if err:
+            return {"error": f"layer ke-{n}: {err['error']}"}
+        if not chat_dataset.ke_geojson(ds)["features"]:
+            return {"error": (f"layer ke-{n} ({ds['judul']}) tidak punya kolom lokasi. Jalankan ulang query dgn "
+                              "ST_AsGeoJSON(geom) AS geojson (atau kolom lat & lon), lalu panggil buat_shp lagi. "
+                              "Kolom sekarang: " + ", ".join(ds["columns"]))}
+        isi.append((ds, item.get("nama")))
+    judul = judul or "Data GIS"
+    try:
+        hasil = chat_dataset.simpan_file(chat_keluaran.buat_shp_zip(judul, isi), "zip", judul)
+    except Exception as e:
+        return {"error": f"Gagal menyusun Shapefile: {e}"}
+    hasil["layer"] = len(isi)
+    actions.append({"nama": "unduh_berkas", "argumen": {**hasil, "judul": judul}})
+    return {"status": "Shapefile (zip) siap diunduh dari chat", **hasil}
+
+
 # Rute jalan sungguhan (bukan garis lurus). Angka utk model dari OSRM (server demo
 # publik, data OpenStreetMap -- pola sama dgn scripts/build_analisis_klaster_subklaster.py);
 # peta menggambar rute Google Directions di browser (kunci Maps JS yg sudah ada),
@@ -1613,6 +1707,7 @@ CHAT_TOOL_DISPATCH = {
     "buat_laporan": _tool_buat_laporan,
     "buat_gambar_grafik": _tool_buat_gambar_grafik,
     "buat_excel": _tool_buat_excel,
+    "buat_shp": _tool_buat_shp,
     "analisis_kabupaten": _tool_analisis_kabupaten,
     "baca_catatan_pengetahuan": _tool_baca_catatan_pengetahuan,
     "rute_jalan": _tool_rute_jalan,
@@ -1647,6 +1742,7 @@ def _run_tool_call(name: str, args: dict, actions: list) -> dict:
     supaya model tetap lanjut menyusun kalimat penutup wajar (bukan menunggu
     hasil eksekusi UI yang memang tidak/belum terjadi saat ini)."""
     jejak = _JEJAK.get()
+    _lapor(_LABEL_TOOL.get(name, "Menjalankan " + name.replace("_", " ")))
     if jejak is not None:
         jejak["tools"].append(name)
         if name == "jalankan_query_sql" and (args or {}).get("sql"):
@@ -2014,6 +2110,7 @@ def _rekam_web(content: list, sumber: dict) -> None:
         tipe = _atr(b, "type")
         if tipe == "server_tool_use" and _atr(b, "name") in ("web_search", "web_fetch"):
             masukan = _atr(b, "input") or {}
+            _lapor(_LABEL_TOOL[_atr(b, "name")])
             if jejak is not None:
                 jejak["tools"].append(_atr(b, "name"))
                 jejak["langkah"].append(f"- {_atr(b, 'name')}({json.dumps(masukan, ensure_ascii=False)[:200]})")
@@ -2184,6 +2281,7 @@ def _call_claude_berjenjang(api_key: str, messages: List, context: Optional[dict
         model = _model_tingkat(t)
         if terakhir is not None and model == _model_tingkat(terakhir):
             continue  # env menyamakan dua tingkat -> tak ada gunanya mengulang model yg sama
+        _lapor(f"Menyusun jawaban dengan {model}" if terakhir is None else f"Mencoba model lebih besar: {model}")
         try:
             hasil = _call_claude(api_key, model, messages, context)
         except _ClaudeGagal as e:
@@ -2287,6 +2385,10 @@ def _periksa_jawaban(pertanyaan: str, teks: str, actions: list, jejak: dict) -> 
     if re.search(r"\b(buat\w*|jadikan|ekspor|export|unduh\w*|download|simpan|versi|bentuk|format)\b.{0,40}\bpdf\b"
                  r"|\b(laporan|dokumen)\s+pdf\b", p) and not any(b.get("format") == "pdf" for b in berkas):
         return "Pengguna meminta PDF, tapi belum ada berkas PDF. Panggil buat_laporan dengan format=\"pdf\"."
+    if re.search(r"\b(buat\w*|jadikan|ekspor|export|unduh\w*|download|simpan|versi|bentuk|format)\b.{0,40}"
+                 r"\b(shp|shapefile)\b", p) and not any(b.get("format") == "zip" for b in berkas):
+        return ("Pengguna meminta Shapefile, tapi belum ada berkas SHP. Panggil buat_shp dgn dataset berlokasi "
+                "(query dgn ST_AsGeoJSON(geom) AS geojson atau kolom lat/lon).")
     if re.search(r"\blaporan\b|\bword\b|\bdocx\b", p) and "unduh_laporan" not in aksi:
         return "Pengguna meminta laporan Word, tapi buat_laporan belum dipanggil. Susun isinya lalu panggil buat_laporan."
     if "Peringatan sistem" in teks:
@@ -2500,8 +2602,12 @@ def _call_chat(messages: List, context: Optional[dict], pengguna: Optional[str] 
         jejak = _jejak_baru()
         _JEJAK.set(jejak)
         _TINGKAT.set(tingkat_awal)
+        if name != "Claude":
+            _lapor(f"Menyusun jawaban dengan {name} ({model})")
         try:
             teks, actions = call(messages, context)
+        except _Dibatalkan:
+            raise HTTPException(499, "Dihentikan oleh pengguna.")
         except _BatasPertanyaan as e:  # provider lain akan sama-sama melewati batas -> berhenti di sini
             print(f"  [chat] {name}: {e}")
             raise HTTPException(429, "Pertanyaan dihentikan karena melewati batas waktu/biaya per pertanyaan. "
@@ -2509,6 +2615,7 @@ def _call_chat(messages: List, context: Optional[dict], pengguna: Optional[str] 
         except Exception as e:
             _BIAYA_SEBELUMNYA.set(_BIAYA_SEBELUMNYA.get() + jejak["biaya_usd"])  # tetap terbayar walau gagal
             errors.append(f"{name}: {e}")
+            _lapor(f"{name} gagal, mencoba penyedia cadangan")
             gagal.append({"provider": name, "model": model, "alasan": _ringkas_alasan(e)})
             print(f"  [chat] provider {name} ({model}) gagal: {str(e)[:300]}")
             continue
@@ -2522,6 +2629,7 @@ def _call_chat(messages: List, context: Optional[dict], pengguna: Optional[str] 
                                       SimpleNamespace(role="user", text="[Pemeriksaan otomatis aplikasi] " + instruksi)]
             if jejak["tingkat"]:  # Claude: jawaban model kecil tak lolos pemeriksaan -> revisi satu tingkat di atasnya
                 _TINGKAT.set(_naik_tingkat(jejak["tingkat"]))
+            _lapor("Memeriksa & memperbaiki jawaban")
             try:
                 teks2, actions2 = call(ulang, context)
                 actions = actions + [a for a in actions2 if a not in actions]

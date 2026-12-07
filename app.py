@@ -48,10 +48,13 @@ import scrape_lalu_lintas_udara_bandara as lalu_lintas_udara_scraper  # noqa: E4
 from db import db_cursor  # noqa: E402
 import psycopg.errors  # noqa: E402  (LockNotAvailable di data_tables)
 from map_layer_labels import map_layer_label as _map_layer_label  # noqa: E402
+from shp_kolom import shp_nama_kolom_aman as _shp_nama_kolom_aman  # noqa: E402
 import auth  # noqa: E402
 import chat_providers  # noqa: E402
 import chat_dataset  # noqa: E402
+import chat_keluaran  # noqa: E402
 import chat_kuota  # noqa: E402
+import chat_tugas  # noqa: E402
 import chat_unggahan  # noqa: E402
 import cer_awp1  # noqa: E402
 import rantai_pasok  # noqa: E402
@@ -8483,23 +8486,6 @@ def maps_layer(request: Request, provinsi: str, layer: str, kabupaten: str = "",
     return Response(content=gzip.decompress(gz), media_type="application/json", headers=kepala)
 
 
-def _shp_nama_kolom_aman(nama_asli: list) -> dict:
-    """nama_asli -> nama field SHP (format DBF, maks 10 karakter, unik) -- dipakai
-    export SHP layer overlay (attrs JSONB sumbernya bebas panjang/karakter apapun,
-    berbeda dari export lain di app.py yg sudah tahu nama kolomnya sendiri)."""
-    terpakai, peta = set(), {}
-    for n in nama_asli:
-        dasar = (re.sub(r"[^A-Za-z0-9_]", "_", n)[:10] or "F").upper()
-        kandidat, i = dasar, 1
-        while kandidat in terpakai:
-            i += 1
-            akhiran = str(i)
-            kandidat = dasar[: 10 - len(akhiran)] + akhiran
-        terpakai.add(kandidat)
-        peta[n] = kandidat
-    return peta
-
-
 @app.get("/api/maps/layer/export/shp")
 def maps_layer_export_shp(provinsi: str, layer: str, kabupaten: str = ""):
     """Unduh satu layer overlay peta (map_layers) sbg SHP + seluruh atribut
@@ -10718,13 +10704,12 @@ def chat_biaya(request: Request, hari: int = 30):
             "baris": jsonable_encoder(baris)}
 
 
-@app.post("/api/chat")
-def chat(payload: ChatRequest, request: Request):
+def _siapkan_chat(payload: ChatRequest, request: Request) -> dict:
+    """Bagian permintaan chat yg butuh `request` (identitas, peran, lampiran) -- dijalankan
+    di thread permintaan, sebelum jawaban disusun (sinkron atau sbg tugas latar)."""
     if not payload.messages:
         raise HTTPException(400, "Tidak ada pesan")
     ident = _resolve_identity(request) or {}
-    peran = getattr(request.state, "role", None)
-    pertanyaan = next((m.text for m in reversed(payload.messages) if m.role == "user"), "")
     # Lampiran (chat_unggahan.py): frontend hanya mengirim id; deskripsi & hak akses
     # disusun di server dari registri, hanya utk lampiran milik pengguna ini.
     context = dict(payload.context or {})
@@ -10739,17 +10724,22 @@ def chat(payload: ChatRequest, request: Request):
             desk = []
         if desk:
             context["lampiran_pengguna"] = {"cara_pakai": chat_unggahan.CARA_PAKAI, "berkas": desk}
-    chat_providers.atur_lampiran(tabel_boleh, pdf_boleh)
-    pengguna = ident.get("username")
-    _periksa_kuota_chat(pengguna, peran)
+    return {"messages": payload.messages, "context": context or None, "pengguna": ident.get("username"),
+            "peran": getattr(request.state, "role", None), "tabel_boleh": tabel_boleh, "pdf_boleh": pdf_boleh,
+            "pertanyaan": next((m.text for m in reversed(payload.messages) if m.role == "user"), "")}
+
+
+def _jawab_chat(siap: dict) -> dict:
+    """Susun jawaban + catat chat_log. Aman dipanggil dari thread lain (tidak menyentuh
+    `request`); contextvar lampiran diatur di sini, di thread yg menjawab."""
+    pengguna, peran, pertanyaan = siap["pengguna"], siap["peran"], siap["pertanyaan"]
+    chat_providers.atur_lampiran(siap["tabel_boleh"], siap["pdf_boleh"])
     try:
-        with chat_kuota.slot_serentak(pengguna or "-"):
-            reply, actions, meta = chat_providers._call_chat(payload.messages, context or None, pengguna, peran)
+        reply, actions, meta = chat_providers._call_chat(siap["messages"], siap["context"], pengguna, peran)
     except HTTPException as e:
-        if e.status_code != 429 or "dihentikan" in str(e.detail):  # tolakan slot serentak tidak dicatat
-            _catat_chat_log(pengguna, peran, pertanyaan, galat=str(e.detail)[:4000])
+        _catat_chat_log(pengguna, peran, pertanyaan, galat=str(e.detail)[:4000])
         raise
-    log_id = _catat_chat_log(ident.get("username"), peran, pertanyaan, meta, actions)
+    log_id = _catat_chat_log(pengguna, peran, pertanyaan, meta, actions)
     # Ke frontend cukup yg perlu ditampilkan; daftar tool/SQL lengkap ada di chat_log.
     tampil = {k: meta.get(k) for k in ("provider", "model", "cadangan", "gagal_sebelumnya",
                                        "durasi_detik", "token_masuk", "token_keluar", "tingkat_model",
@@ -10759,6 +10749,60 @@ def chat(payload: ChatRequest, request: Request):
     # Memori langkah (tool/SQL/cuplikan hasil): disimpan frontend di pesan & dikirim
     # balik di riwayat supaya pertanyaan lanjutan bisa meneruskan, bukan menebak.
     return {"reply": reply, "actions": actions, "meta": tampil, "memori": meta.get("memori") or ""}
+
+
+@app.post("/api/chat")
+def chat(payload: ChatRequest, request: Request):
+    """Versi sinkron (satu permintaan sampai jawaban jadi): dipakai scripts/uji_chat.py &
+    klien skrip. UI memakai POST /api/chat/tugas (tugas latar + langkah langsung)."""
+    siap = _siapkan_chat(payload, request)
+    _periksa_kuota_chat(siap["pengguna"], siap["peran"])
+    with chat_kuota.slot_serentak(siap["pengguna"] or "-"):
+        return _jawab_chat(siap)
+
+
+@app.post("/api/chat/tugas")
+def chat_tugas_mulai(payload: ChatRequest, request: Request):
+    """Mulai pertanyaan sbg tugas latar (chat_tugas.py): kembali seketika dgn tugas_id;
+    status & langkah dibaca lewat GET /api/chat/tugas/{id}. Kuota & slot serentak
+    diperiksa DI SINI supaya penolakan langsung terlihat."""
+    siap = _siapkan_chat(payload, request)
+    _periksa_kuota_chat(siap["pengguna"], siap["peran"])
+    kunci_slot = siap["pengguna"] or "-"
+    chat_kuota.ambil_slot(kunci_slot)
+    try:
+        tugas = chat_tugas.buat(siap["pengguna"], siap["pertanyaan"])
+    except Exception:
+        chat_kuota.lepas_slot(kunci_slot)
+        raise
+
+    def kerja(t):
+        chat_providers._PROGRES.set(t.langkah)
+        chat_providers._CEK_BATAL.set(t.dibatalkan)
+        t.langkah("Memahami pertanyaan")
+        try:
+            return jsonable_encoder(_jawab_chat(siap))
+        except chat_providers._Dibatalkan:  # mis. berhenti di luar loop provider
+            raise HTTPException(499, "Dihentikan oleh pengguna.")
+
+    chat_tugas.jalankan(tugas, kerja, saat_selesai=lambda: chat_kuota.lepas_slot(kunci_slot))
+    return {"tugas_id": tugas.id}
+
+
+@app.get("/api/chat/tugas/{tugas_id}")
+def chat_tugas_status(tugas_id: str, request: Request, sejak: int = 0):
+    """Status tugas (berjalan/selesai/galat/dibatalkan) + langkah baru sejak `sejak`;
+    hasil berisi jawaban lengkap saat selesai. Hanya pemilik tugas."""
+    status = chat_tugas.baca(tugas_id, (_resolve_identity(request) or {}).get("username"), sejak)
+    if not status:
+        raise HTTPException(404, "Tugas tidak ditemukan atau sudah kedaluwarsa")
+    return status
+
+
+@app.post("/api/chat/tugas/{tugas_id}/batal")
+def chat_tugas_batal(tugas_id: str, request: Request):
+    ok = chat_tugas.batalkan(tugas_id, (_resolve_identity(request) or {}).get("username"))
+    return {"dibatalkan": ok}
 
 
 @app.post("/api/chat/unggah")
@@ -10862,9 +10906,17 @@ def chat_dataset_geojson(dataset_id: str, kolom_geometri: str = "", kolom_lat: s
 @app.get("/api/chat/dataset/{dataset_id}/export")
 def chat_dataset_export(dataset_id: str, format: str = "xlsx"):
     ds = _chat_dataset_atau_404(dataset_id)
+    if format == "shp":
+        try:
+            konten = chat_keluaran.buat_shp_zip(ds["judul"], [(ds, ds["judul"])])
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        nama = chat_dataset._nama_berkas(ds["judul"], "zip")
+        return Response(konten, media_type="application/zip",
+                        headers={"Content-Disposition": f'attachment; filename="{nama}"'})
     fn = {"xlsx": chat_dataset.ekspor_xlsx, "csv": chat_dataset.ekspor_csv, "geojson": chat_dataset.ekspor_geojson}.get(format)
     if not fn:
-        raise HTTPException(400, "format harus xlsx, csv, atau geojson")
+        raise HTTPException(400, "format harus xlsx, csv, geojson, atau shp")
     konten, media, nama = fn(ds)
     return Response(konten, media_type=media, headers={"Content-Disposition": f'attachment; filename="{nama}"'})
 

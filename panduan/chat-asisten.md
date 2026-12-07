@@ -183,6 +183,27 @@
   a PNG or a report with charts satisfies "grafik"; "buat/unduh … pdf" needs a
   pdf file (reading an attached PDF does not trigger it). Needs `matplotlib`
   (requirements.txt) on staging.
+  **SHP:** `buat_shp` (≤10 layers, one dataset each) and the table card's SHP
+  button (`/api/chat/dataset/{id}/export?format=shp`) → `chat_keluaran.buat_shp_zip`:
+  pyogrio in a `TemporaryDirectory`, WGS84, utf-8 `.cpg`, DBF-safe column names
+  via [shp_kolom.py](../shp_kolom.py) (shared with the overlay SHP export) and
+  `KAMUS_KOLOM.txt` (name map, SQL, rows without location, AI-draft note).
+  Mixed geometry types become one shapefile per type (`_titik/_garis/_poligon`)
+  instead of being dropped; GeometryCollections are skipped and counted.
+  **Background jobs ([chat_tugas.py](../chat_tugas.py), 7 Dec 2026):** the UI
+  sends `POST /api/chat/tugas` (returns `tugas_id` at once) and polls
+  `GET /api/chat/tugas/{id}?sejak=n` ~1 s for new steps + final result;
+  `POST …/batal` stops it. `POST /api/chat` stays synchronous (uji_chat,
+  scripts). Job state = JSON in `.cache/chat_tugas/` (atomic write, read by any
+  worker, owner-only, 24 h). Steps come from `_lapor()` (`_LABEL_TOOL` per tool,
+  model choice/escalation, fallback provider, revision), via the `_PROGRES`
+  contextvar set in the job thread; `_CEK_BATAL` is checked in `_batas_habis`
+  at each tool round → `_Dibatalkan` → 499, no fallback provider. The quota
+  and simultaneous-question slot are checked at submit; the slot is released
+  when the thread ends. A job with no update for question-limit + 360 s is
+  reported as cut off (server restart). The tab stores the job id in
+  sessionStorage and resumes waiting after a reload. Answer text is not
+  streamed token by token: answers are checked/revised before delivery.
   **DeepSeek (7 Oct 2026)** is second: OpenAI-compatible
   (`api.deepseek.com/chat/completions`) via `_call_openai_compatible`, default
   `deepseek-v4-pro` (`deepseek-flash` is cheaper). Thinking mode is on by

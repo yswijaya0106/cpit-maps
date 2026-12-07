@@ -90,6 +90,9 @@ KHUSUS skor IJD/Prioritisasi Teknokratik (parameter A-E): skor ini TIDAK tersimp
 ulang tiap kali dari rumus berbobot resmi lintas banyak tabel) — WAJIB pakai fungsi hitung_skor_ijd_usulan \
 untuk pertanyaan soal skor usulan tertentu, JANGAN coba hitung sendiri lewat jalankan_query_sql, hasilnya \
 tidak akan sesuai kaidah resmi. \
+Bila pengguna minta MENAMPILKAN/MENYALAKAN layer overlay lain yang sudah ada (arus perdagangan, jalur kereta api, \
+jalan, kawasan, dsb.), cari dulu dgn daftar_layer_peta_overlay(kata_kunci="tema wilayah") lalu panggil \
+tampilkan_layer_peta dgn nilai persisnya -- JANGAN menyimpulkan datanya tidak ada sebelum mencari. \
 Bila pengguna minta MENAMPILKAN/MENYALAKAN layer batas kecamatan/kabupaten/provinsi di peta untuk suatu usulan \
 (bukan sekadar bertanya datanya), pakai fungsi tampilkan_layer_batas_administratif_usulan (id usulan + level) — \
 fungsi ini otomatis mencari layer yang tepat dari lokasi usulan, JANGAN coba rakit sendiri lewat \
@@ -309,11 +312,17 @@ CHAT_TOOLS = [
                 "sama sekali): daftar sub-wilayahnya. Isi 'provinsi' + 'kabupaten' dgn nilai PERSIS dari "
                 "langkah sebelumnya (untuk bucket nasional flat spt BANDARA/JALAN NASIONAL/BATAS "
                 "PROVINSI, nilai 'kabupaten' persisnya memang string KOSONG \"\" — tetap kirim \"\" "
-                "sebagai argumen, JANGAN dihilangkan): daftar layer di dalamnya."
+                "sebagai argumen, JANGAN dihilangkan): daftar layer di dalamnya. CARA TERCEPAT: isi "
+                "'kata_kunci' (mis. 'perdagangan Jakarta', 'kereta api Banten', 'pelabuhan Sumut') -> "
+                "langsung dapat provinsi/kabupaten/layer persis yang cocok. Catatan struktur: utk layer "
+                "tematik, kolom 'provinsi' berisi NAMA TEMA (mis. 'ARUS PERDAGANGAN ANTAR PROVINSI') dan "
+                "provinsi sebenarnya ada di 'kabupaten' (mis. 'DKI Jakarta') -- jadi jangan menyimpulkan "
+                "layer tidak ada hanya karena provinsi='DKI JAKARTA' kosong."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "kata_kunci": {"type": "string", "description": "Cari layer berdasarkan tema + wilayah, mis. 'perdagangan Jakarta'"},
                     "provinsi": {"type": "string", "description": "Nama bucket/provinsi persis dari hasil panggilan tanpa argumen"},
                     "kabupaten": {"type": "string", "description": "Nama sub-wilayah persis dari hasil panggilan dgn provinsi saja -- boleh string kosong \"\" untuk bucket nasional flat, tapi harus tetap dikirim (jangan dihilangkan) begitu sudah tahu nilainya"},
                 },
@@ -357,6 +366,27 @@ CHAT_TOOLS = [
                 "type": "object",
                 "properties": {"id": {"type": "integer", "description": "ID usulan yang mau ditampilkan"}},
                 "required": ["id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "tampilkan_layer_peta",
+            "description": (
+                "Menyalakan layer overlay peta yang SUDAH ADA di aplikasi (sama spt mencentang layer di panel "
+                "Overlay Peta): arus perdagangan, jalur kereta api, jalan, pelabuhan, kawasan, batas wilayah, dsb. "
+                "Isi provinsi/kabupaten/layer PERSIS dari daftar_layer_peta_overlay (pakai kata_kunci). Pakai ini "
+                "bila pengguna minta 'tampilkan layer/jalur/peta X' -- tidak perlu SQL ke map_layers."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "provinsi": {"type": "string"},
+                    "kabupaten": {"type": "string", "description": "Boleh string kosong \"\" utk bucket nasional flat"},
+                    "layer": {"type": "string"},
+                },
+                "required": ["provinsi", "layer"],
             },
         },
     },
@@ -605,6 +635,7 @@ _TOOLS_NEED_ACTIONS_PARAM = {
     "tampilkan_layer_batas_administratif_usulan", "jalankan_query_sql",
     "tampilkan_tabel", "buat_grafik", "tampilkan_di_peta", "buat_laporan", "analisis_kabupaten", "rute_jalan",
     "buat_gambar_grafik", "buat_excel", "buat_shp", "cari_tempat",
+    "tampilkan_layer_peta",
 }
 
 # Pengguna yg sedang chat (dicatat di dataset/laporan). ContextVar, bukan
@@ -746,7 +777,8 @@ def _jejak_baru() -> dict:
 _TOOLS_TANPA_MEMORI = {"daftar_tabel_database", "baca_catatan_pengetahuan", "tampilkan_tabel", "buat_grafik",
                        "tampilkan_di_peta", "buat_laporan", "daftar_layer_peta_overlay", "buat_gambar_grafik",
                        "buat_excel", "buat_shp",
-                       "cari_tempat"}  # hasil Google Places tidak boleh disimpan -> tidak ikut memori
+                       "cari_tempat",  # hasil Google Places tidak boleh disimpan -> tidak ikut memori
+                       "tampilkan_layer_peta"}
 _MAKS_MEMORI = 4000
 _POLA_MEMORI = re.compile(r"<memori>(.*?)</memori>", re.DOTALL)
 
@@ -832,6 +864,7 @@ _LABEL_TOOL = {
     "buat_excel": "Menyusun berkas Excel",
     "buat_shp": "Menyusun Shapefile",
     "cari_tempat": "Mencari tempat di Google Maps",
+    "tampilkan_layer_peta": "Menyalakan layer peta",
     "web_search": "Mencari di internet",
     "web_fetch": "Membaca halaman web",
 }
@@ -905,12 +938,76 @@ def _tool_hitung_skor_ijd_usulan(id=None, tahun=2026) -> dict:
         return {"error": e.detail}
 
 
-def _tool_daftar_layer_peta_overlay(provinsi=None, kabupaten=None) -> dict:
+# Kata yg tidak membedakan layer (muncul di hampir semua permintaan) -> diabaikan saat mencari.
+_KATA_UMUM_LAYER = {"di", "ke", "dan", "yang", "dari", "pada", "untuk", "layer", "peta", "data", "wilayah", "provinsi",
+                    "kabupaten", "kota", "tampilkan", "tunjukkan", "nyalakan", "lihat", "jalur", "nya", "jalurnya",
+                    "seluruh", "semua", "indonesia", "the", "kab"}
+
+
+def _kata_kunci_layer(teks: str) -> list:
+    kata = [k for k in re.findall(r"[a-z0-9]+", (teks or "").lower()) if len(k) >= 3 and k not in _KATA_UMUM_LAYER]
+    return list(dict.fromkeys(kata))[:6]
+
+
+def _peringkat_layer(baris: list, kata: list) -> list:
+    """Urutkan kandidat map_layer_meta: jumlah kata yg cocok (di provinsi/kabupaten/layer/label),
+    lalu yg cocok di kabupaten (wilayah spesifik) didahulukan dari baris 'Seluruh Indonesia'."""
+    def skor(r):
+        teks = " ".join(str(r.get(k) or "") for k in ("provinsi", "kabupaten", "layer", "label")).lower()
+        cocok = sum(1 for k in kata if k in teks)
+        kab = str(r.get("kabupaten") or "").lower()
+        return (cocok, sum(1 for k in kata if k in kab), -len(teks))
+    hasil = [r for r in baris if skor(r)[0] > 0]
+    return sorted(hasil, key=skor, reverse=True)
+
+
+def _cari_layer_kata_kunci(kata_kunci: str) -> dict:
+    kata = _kata_kunci_layer(kata_kunci)
+    if not kata:
+        return {"error": "kata_kunci terlalu umum -- sebut tema/wilayah, mis. 'perdagangan Jakarta'"}
+    pola = [f"%{k}%" for k in kata]
+    with db_cursor() as cur:
+        cur.execute(
+            "SELECT provinsi, kabupaten, layer, label, feature_count FROM map_layer_meta "
+            "WHERE concat_ws(' ', provinsi, kabupaten, layer, label) ILIKE ANY(%s) LIMIT 2000",
+            (pola,),
+        )
+        baris = [dict(r) for r in cur.fetchall()]
+    teratas = _peringkat_layer(baris, kata)[:20]
+    if not teratas:
+        return {"layer_cocok": [], "catatan": "Tidak ada layer yang cocok. Coba kata lain atau daftar_layer_peta_overlay tanpa argumen."}
+    return {"layer_cocok": teratas,
+            "catatan": "Pakai provinsi/kabupaten/layer persis ini di tampilkan_layer_peta (kabupaten boleh \"\")."}
+
+
+def _tool_tampilkan_layer_peta(provinsi=None, kabupaten="", layer=None, actions=None) -> dict:
+    if not provinsi or not layer:
+        return {"error": "provinsi dan layer diperlukan -- cari dulu dgn daftar_layer_peta_overlay(kata_kunci=...)"}
+    kabupaten = kabupaten or ""
+    with db_cursor() as cur:
+        cur.execute(
+            "SELECT provinsi, kabupaten, layer, label, feature_count FROM map_layer_meta "
+            "WHERE lower(provinsi)=lower(%s) AND lower(kabupaten)=lower(%s) AND lower(layer)=lower(%s) LIMIT 1",
+            (provinsi, kabupaten, layer),
+        )
+        r = cur.fetchone()
+    if not r:
+        saran = _cari_layer_kata_kunci(f"{layer} {kabupaten} {provinsi}").get("layer_cocok", [])[:5]
+        return {"error": "Layer tidak ditemukan dgn nilai persis itu.", "mungkin_maksud": saran}
+    actions.append({"nama": "tampilkan_layer_peta_overlay",
+                    "argumen": {"provinsi": r["provinsi"], "kabupaten": r["kabupaten"], "layer": r["layer"]}})
+    return {"status": "layer dinyalakan di peta", "label": r["label"] or r["layer"],
+            "jumlah_fitur": r["feature_count"]}
+
+
+def _tool_daftar_layer_peta_overlay(provinsi=None, kabupaten=None, kata_kunci=None) -> dict:
     # Reuse endpoint /api/maps/* yang sudah ada apa adanya (fungsi FastAPI
     # tetap bisa dipanggil langsung sbg fungsi Python biasa, dekorator tidak
     # mengubah calling convention-nya) -- BUKAN query map_layers manual di sini,
     # supaya konsisten dgn hierarki yang sama dipakai UI topbar "Overlay Peta".
     from app import maps_provinces, maps_kabupaten, maps_layers  # lazy: hindari circular import
+    if kata_kunci and not provinsi:
+        return _cari_layer_kata_kunci(kata_kunci)
     if not provinsi:
         return {"provinsi_atau_kategori": maps_provinces()}
     # "kabupaten" is None (kosong dari model = belum dipilih) BEDA dgn ""
@@ -1793,6 +1890,7 @@ CHAT_TOOL_DISPATCH = {
     "buat_excel": _tool_buat_excel,
     "buat_shp": _tool_buat_shp,
     "cari_tempat": _tool_cari_tempat,
+    "tampilkan_layer_peta": _tool_tampilkan_layer_peta,
     "analisis_kabupaten": _tool_analisis_kabupaten,
     "baca_catatan_pengetahuan": _tool_baca_catatan_pengetahuan,
     "rute_jalan": _tool_rute_jalan,
@@ -2121,6 +2219,9 @@ def _dengan_cache_pesan_terakhir(pesan: list) -> list:
     return list(pesan[:-1]) + [{**akhir, "content": blok}]
 
 
+_POLA_KREDIT_HABIS = re.compile(r"credit balance|billing|insufficient|spending limit|quota", re.IGNORECASE)
+
+
 class _ClaudeGagal(RuntimeError):
     """eskalasi=True -> pantas dicoba lagi dgn model Claude yg lebih besar (loop tool
     habis, jawaban kosong, model tak tersedia). False (kunci salah, kredit/kuota habis,
@@ -2259,6 +2360,9 @@ def _call_claude(api_key: str, model: str, messages: List, context: Optional[dic
                 **extra,
             )
         except anthropic.APIStatusError as e:
+            if _POLA_KREDIT_HABIS.search(str(e.message)):
+                # kredit/saldo habis berlaku utk SEMUA model -> jangan naik tingkat, langsung provider berikutnya
+                raise _ClaudeGagal(f"Claude ({model}): {e.message}", eskalasi=False)
             if web and e.status_code == 400 and "web_" in str(e.message):
                 # tipe tool web tak didukung model/akun ini -> lanjut tanpa web, jangan gagalkan chat
                 print(f"  [chat] web tool ditolak {model}, lanjut tanpa web: {str(e.message)[:200]}")

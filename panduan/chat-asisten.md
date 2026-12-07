@@ -219,6 +219,16 @@
   is referrer-restricted), `CHAT_PLACES` (on), `CHAT_PLACES_PERAN`
   (`admin,user`), `CHAT_PLACES_MAKS_PER_PERTANYAAN` (5), `CHAT_HARGA_PLACES_USD`
   (0.035, added to `biaya_usd` per request, also on errors).
+  **Overlay layers from chat (7 Dec 2026):** thematic buckets store the THEME in
+  `map_layer_meta.provinsi` and the real province in `kabupaten` (e.g.
+  `ARUS PERDAGANGAN ANTAR PROVINSI` / `DKI Jakarta`), so `WHERE provinsi ILIKE
+  '%JAKARTA%'` finds nothing — gpt-4o-mini fell into this. `daftar_layer_peta_overlay`
+  now takes `kata_kunci` (stopwords dropped, ranked by words matched, then
+  matches in `kabupaten`), and `tampilkan_layer_peta` turns on any existing
+  overlay after an exact (case-insensitive) lookup, emitting the existing
+  `tampilkan_layer_peta_overlay` action with the stored spelling; a miss
+  returns `mungkin_maksud`. Note `chat_pengetahuan/arus_perdagangan.md`.
+  Claude errors matching credit/billing/quota no longer escalate tiers.
   **DeepSeek (7 Oct 2026)** is second: OpenAI-compatible
   (`api.deepseek.com/chat/completions`) via `_call_openai_compatible`, default
   `deepseek-v4-pro` (`deepseek-flash` is cheaper). Thinking mode is on by

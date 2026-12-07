@@ -115,7 +115,25 @@
   are `GET /api/chat/dataset/{id}[/geojson|/export?format=xlsx|csv|geojson]`
   and `/api/chat/file/{id}`. Chat replies are rendered with marked +
   DOMPurify (CDN), with `renderMarkdownLite` as the fallback. Claude is now
-  **first** in `_chat_providers` (default `claude-opus-5`).
+  **first** in `_chat_providers`.
+  **Model routing (7 Dec 2026, AI standard v1.21 §4.2):** `_pilih_tingkat`
+  (regex rules, no LLM) picks a tier per question: `ringan` (greetings,
+  "apa itu X" without data words) → `CLAUDE_MODEL_RINGAN` (default
+  `claude-haiku-5-5`); `berat` (analisis/bandingkan/laporan/rekomendasi/
+  skor/prioritas/kenapa…, attachments, ≥400 chars) → `CLAUDE_MODEL`
+  (default `claude-opus-5-5`, also used by `_plain_claude`); everything else
+  `sedang` → `CLAUDE_MODEL_SEDANG` (`claude-sonnet-5-5`). It deliberately leans
+  upward. `_call_claude_berjenjang` escalates one tier on empty answer, tool
+  loop exhausted, or 400/404; auth/quota/5xx (`_ClaudeGagal.eskalasi=False`)
+  go straight to the next provider. A revision after `_periksa_jawaban` also
+  goes up one tier. `CHAT_ROUTING_MODEL=0` = always `CLAUDE_MODEL`.
+  `meta.model` / `tingkat_model` give the model that actually answered.
+  **Incremental cache:** besides tools + static system, `_dengan_cache_pesan_terakhir`
+  puts a breakpoint on the last message of each tool round (3 breakpoints,
+  API max 4); the stored history is never mutated. `token_masuk` stays the
+  total input; `token_cache_baca`/`_tulis` (also in `chat_log` and
+  `uji_chat` output) give the cache breakdown. Check cache rate and quality
+  with `scripts/uji_chat.py` before changing tier defaults.
   **DeepSeek (7 Oct 2026)** is second: OpenAI-compatible
   (`api.deepseek.com/chat/completions`) via `_call_openai_compatible`, default
   `deepseek-v4-pro` (`deepseek-flash` is cheaper). Thinking mode is on by

@@ -42,7 +42,16 @@ GROK_API_URL = "https://api.x.ai/v1/chat/completions"
 
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 
-CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-opus-5")
+# Routing model Claude per pertanyaan (standar pengembangan AI v1.21 §4.2 / A8):
+# tidak semua pertanyaan butuh model terbesar. CLAUDE_MODEL = tingkat "berat"
+# (juga dipakai _plain_claude di app.py), dua lainnya utk "sedang"/"ringan".
+# Model kecil gagal (loop tool habis, jawaban kosong, model tak tersedia) ->
+# otomatis naik tingkat sebelum pindah provider. CHAT_ROUTING_MODEL=0 ->
+# semua pertanyaan ke CLAUDE_MODEL seperti dulu.
+CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-opus-5-5")
+CLAUDE_MODEL_SEDANG = os.getenv("CLAUDE_MODEL_SEDANG", "claude-sonnet-5-5")
+CLAUDE_MODEL_RINGAN = os.getenv("CLAUDE_MODEL_RINGAN", "claude-haiku-5-5")
+CHAT_ROUTING_MODEL = os.getenv("CHAT_ROUTING_MODEL", "1").strip().lower() not in ("0", "false", "tidak", "off")
 
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite")
 
@@ -606,8 +615,11 @@ def _tool_baca_catatan_pengetahuan(nama=None) -> dict:
 
 
 def _jejak_baru() -> dict:
-    return {"token_masuk": 0, "token_keluar": 0, "tools": [], "sql": [], "hasil": [], "catatan_dibaca": [],
-            "langkah": []}
+    # token_masuk = SEMUA token input (termasuk yg dibaca/ditulis cache, spt dulu, supaya
+    # angka lama tetap sebanding); rincian cache terpisah di token_cache_baca/_tulis.
+    return {"token_masuk": 0, "token_keluar": 0, "token_cache_baca": 0, "token_cache_tulis": 0,
+            "tools": [], "sql": [], "hasil": [], "catatan_dibaca": [], "langkah": [],
+            "model": None, "tingkat": None, "eskalasi": []}
 
 
 # Memori antar-giliran: dulu model hanya melihat teks jawabannya sendiri di
@@ -647,11 +659,14 @@ def _memori_jawaban(jejak: dict) -> str:
     return teks if len(teks) <= _MAKS_MEMORI else teks[:_MAKS_MEMORI] + "\n- …(dipotong)"
 
 
-def _catat_token(masuk, keluar):
+def _catat_token(masuk, keluar, cache_baca=0, cache_tulis=0):
+    """masuk = total token input (sudah termasuk cache_baca + cache_tulis)."""
     j = _JEJAK.get()
     if j is not None:
         j["token_masuk"] += int(masuk or 0)
         j["token_keluar"] += int(keluar or 0)
+        j["token_cache_baca"] += int(cache_baca or 0)
+        j["token_cache_tulis"] += int(cache_tulis or 0)
 _TOOLS_PENILAIAN = {"hitung_skor_ijd_usulan"}
 _TABEL_PENILAIAN = re.compile(r"\b(penilaian_bappenas_ai|cer_awp1_koridor)\b", re.IGNORECASE)
 
@@ -1519,7 +1534,10 @@ def _call_openai_compatible(provider: str, api_url: str, api_key: str, model: st
             raise RuntimeError(f"{provider}: {detail}")
 
         data = resp.json()
-        _catat_token((data.get("usage") or {}).get("prompt_tokens"), (data.get("usage") or {}).get("completion_tokens"))
+        usage = data.get("usage") or {}
+        # cache otomatis provider: DeepSeek prompt_cache_hit_tokens, OpenAI/Groq/Grok prompt_tokens_details
+        _catat_token(usage.get("prompt_tokens"), usage.get("completion_tokens"),
+                     usage.get("prompt_cache_hit_tokens") or (usage.get("prompt_tokens_details") or {}).get("cached_tokens"))
         choices = data.get("choices") or []
         if not choices:
             raise RuntimeError(f"{provider}: tidak mengembalikan jawaban")
@@ -1583,7 +1601,9 @@ def _call_openai_responses(api_key: str, model: str, messages: List, context: Op
             raise RuntimeError(f"OpenAI: {detail}")
 
         data = resp.json()
-        _catat_token((data.get("usage") or {}).get("input_tokens"), (data.get("usage") or {}).get("output_tokens"))
+        usage = data.get("usage") or {}
+        _catat_token(usage.get("input_tokens"), usage.get("output_tokens"),
+                     (usage.get("input_tokens_details") or {}).get("cached_tokens"))
         output = data.get("output") or []
 
         function_calls = [item for item in output if item.get("type") == "function_call"]
@@ -1665,8 +1685,8 @@ def _call_gemini(api_key: str, model: str, messages: List, context: Optional[dic
             raise RuntimeError(f"Gemini: {detail}")
 
         data = resp.json()
-        _catat_token((data.get("usageMetadata") or {}).get("promptTokenCount"),
-                     (data.get("usageMetadata") or {}).get("candidatesTokenCount"))
+        um = data.get("usageMetadata") or {}
+        _catat_token(um.get("promptTokenCount"), um.get("candidatesTokenCount"), um.get("cachedContentTokenCount"))
         candidates = data.get("candidates") or []
         if not candidates:
             raise RuntimeError("Gemini: tidak mengembalikan jawaban")
@@ -1700,6 +1720,40 @@ CLAUDE_TOOLS = [
 CLAUDE_TOOLS[-1] = {**CLAUDE_TOOLS[-1], "cache_control": {"type": "ephemeral"}}
 
 
+_CACHE = {"type": "ephemeral"}
+
+
+def _dengan_cache_pesan_terakhir(pesan: list) -> list:
+    """Salinan `pesan` dgn breakpoint cache di blok terakhir pesan terakhir (cache
+    bertahap, standar AI §4.3): tiap putaran tool, riwayat + hasil tool putaran
+    sebelumnya dibaca dari cache (~0,1x harga input), bukan dibayar penuh lagi.
+    Riwayat asli tidak diubah, jadi breakpoint tetap 3 (tools, system, pesan
+    terakhir) -- batas API 4. Pesan kosong/bentuk lain dibiarkan apa adanya."""
+    if not pesan:
+        return pesan
+    akhir = pesan[-1]
+    isi = akhir.get("content")
+    if isinstance(isi, str):
+        if not isi.strip():
+            return pesan
+        blok = [{"type": "text", "text": isi, "cache_control": _CACHE}]
+    elif isinstance(isi, list) and isi and isinstance(isi[-1], dict):
+        blok = list(isi[:-1]) + [{**isi[-1], "cache_control": _CACHE}]
+    else:
+        return pesan
+    return list(pesan[:-1]) + [{**akhir, "content": blok}]
+
+
+class _ClaudeGagal(RuntimeError):
+    """eskalasi=True -> pantas dicoba lagi dgn model Claude yg lebih besar (loop tool
+    habis, jawaban kosong, model tak tersedia). False (kunci salah, kredit/kuota habis,
+    server down) -> langsung ke provider berikutnya; model lain pun akan gagal sama."""
+
+    def __init__(self, pesan: str, eskalasi: bool):
+        super().__init__(pesan)
+        self.eskalasi = eskalasi
+
+
 def _call_claude(api_key: str, model: str, messages: List, context: Optional[dict]) -> tuple:
     actions: list = []
     client = anthropic.Anthropic(api_key=api_key, timeout=300.0)
@@ -1708,7 +1762,7 @@ def _call_claude(api_key: str, model: str, messages: List, context: Optional[dic
     for _ in range(_MAKS_PUTARAN_TOOL):  # batas jumlah putaran pemanggilan fungsi, cegah loop tak berujung
         try:
             system_blocks = [{"type": "text", "text": _chat_system_text(None, dengan_catatan=False),
-                              "cache_control": {"type": "ephemeral"}}]
+                              "cache_control": _CACHE}]
             if _CATATAN.get():  # catatan topik berbeda per pertanyaan -> di LUAR blok yg di-cache
                 system_blocks.append({"type": "text", "text": _CATATAN.get().strip()})
             if context:  # konteks rute berubah-ubah -> di LUAR blok yg di-cache
@@ -1718,19 +1772,23 @@ def _call_claude(api_key: str, model: str, messages: List, context: Optional[dic
                 max_tokens=16000,
                 system=system_blocks,
                 tools=CLAUDE_TOOLS,
-                messages=claude_messages,
+                messages=_dengan_cache_pesan_terakhir(claude_messages),
             )
+        except anthropic.APIStatusError as e:
+            # 404 = model tidak tersedia utk akun ini, 400 = parameter tak didukung model ini
+            raise _ClaudeGagal(f"Claude ({model}): {e.message}", eskalasi=e.status_code in (400, 404))
         except anthropic.APIError as e:
-            raise RuntimeError(f"Claude: {e.message}")
+            raise _ClaudeGagal(f"Claude ({model}): {e.message}", eskalasi=False)
 
         u = response.usage
-        _catat_token((u.input_tokens or 0) + (getattr(u, "cache_read_input_tokens", 0) or 0)
-                     + (getattr(u, "cache_creation_input_tokens", 0) or 0), u.output_tokens)
+        cache_baca = getattr(u, "cache_read_input_tokens", 0) or 0
+        cache_tulis = getattr(u, "cache_creation_input_tokens", 0) or 0
+        _catat_token((u.input_tokens or 0) + cache_baca + cache_tulis, u.output_tokens, cache_baca, cache_tulis)
         tool_use_blocks = [b for b in response.content if b.type == "tool_use"]
         if not tool_use_blocks:
             text = "".join(b.text for b in response.content if b.type == "text")
             if not text:
-                raise RuntimeError("Claude: jawaban kosong")
+                raise _ClaudeGagal(f"Claude ({model}): jawaban kosong", eskalasi=True)
             return text, actions
 
         claude_messages.append({"role": "assistant", "content": response.content})
@@ -1744,7 +1802,87 @@ def _call_claude(api_key: str, model: str, messages: List, context: Optional[dic
         ]
         claude_messages.append({"role": "user", "content": tool_results})
 
-    raise RuntimeError("Claude: terlalu banyak pemanggilan fungsi")
+    raise _ClaudeGagal(f"Claude ({model}): terlalu banyak pemanggilan fungsi", eskalasi=True)
+
+
+# ---------- Routing model Claude per pertanyaan (aturan, bukan LLM) ----------
+_TINGKAT_MODEL = ("ringan", "sedang", "berat")
+# Butuh penalaran panjang / banyak langkah / hasil berdampak keputusan -> model terbesar.
+_POLA_BERAT = re.compile(
+    r"\b(analisi?s|analisa|bandingk|perbandingan|korelasi|lintas|laporan|rekomendasi|strategi|evaluasi|"
+    r"kajian|kaji|simulasi|proyeksi|penilaian|skor|skoring|prioritas|justifikasi|logic\s*frame|"
+    r"kerangka\s*logis|kenapa|mengapa|dampak|implikasi|telaah|rangkum\s+seluruh)", re.IGNORECASE)
+# Sapaan / basa-basi / definisi istilah -> model kecil cukup. Sengaja sempit: pertanyaan
+# lanjutan pendek ("yang nomor 3 tadi?") TIDAK ringan, krn harus meneruskan memori langkah.
+# Sapaan harus SELURUH pesan ("ok, tampilkan usulan Aceh" bukan sapaan).
+_POLA_SAPAAN = re.compile(
+    r"\s*(halo|hal+o|hai|hi|hello|pagi|siang|sore|malam|selamat\s+(pagi|siang|sore|malam)|terima\s*kasih|"
+    r"makasih|thanks?|thank\s+you|ok(e|ay)?|sip|siap|baik|mantap)"
+    r"([\s,]+(ya|yah|banyak|kak|pak|bu|min|semua|asisten|sijalan))*[\s!.,?🙏👍]*", re.IGNORECASE)
+_POLA_ISTILAH = re.compile(
+    r"\s*(apa\s+(itu|arti|maksud|kepanjangan|singkatan)\b|siapa\s+(kamu|anda)\b|kamu\s+bisa\s+apa|"
+    r"bisa\s+bantu\s+apa)", re.IGNORECASE)
+# Menyebut data -> butuh tool -> bukan ringan walau diawali "apa itu".
+_POLA_MINTA_DATA = re.compile(
+    r"\d|\b(usulan|ruas|provinsi|kabupaten|kota|kecamatan|tertinggi|terendah|terbesar|terkecil|berapa|"
+    r"daftar|tampilkan|cari|peta|grafik|tabel|rute)\b", re.IGNORECASE)
+_MAKS_KAR_RINGAN = 80
+_MIN_KAR_BERAT = 400
+_TINGKAT = contextvars.ContextVar("chat_tingkat_model", default="berat")
+
+
+def _pilih_tingkat(pertanyaan: str, context: Optional[dict] = None) -> str:
+    """Tingkat model utk satu pertanyaan: 'ringan' | 'sedang' | 'berat'. Sengaja
+    condong ke atas: salah naik cuma lebih mahal, salah turun menurunkan mutu."""
+    if not CHAT_ROUTING_MODEL:
+        return "berat"
+    teks = (pertanyaan or "").strip()
+    if (context or {}).get("lampiran_pengguna") or len(teks) >= _MIN_KAR_BERAT or _POLA_BERAT.search(teks):
+        return "berat"
+    if len(teks) <= _MAKS_KAR_RINGAN and (
+            _POLA_SAPAAN.fullmatch(teks)
+            or (_POLA_ISTILAH.match(teks) and not _POLA_MINTA_DATA.search(teks))):
+        return "ringan"
+    return "sedang"
+
+
+def _model_tingkat(tingkat: str) -> str:
+    return {"ringan": CLAUDE_MODEL_RINGAN, "sedang": CLAUDE_MODEL_SEDANG}.get(tingkat, CLAUDE_MODEL)
+
+
+def _naik_tingkat(tingkat: Optional[str]) -> str:
+    i = _TINGKAT_MODEL.index(tingkat) if tingkat in _TINGKAT_MODEL else len(_TINGKAT_MODEL) - 1
+    return _TINGKAT_MODEL[min(i + 1, len(_TINGKAT_MODEL) - 1)]
+
+
+def _call_claude_berjenjang(api_key: str, messages: List, context: Optional[dict]) -> tuple:
+    """_call_claude mulai dari tingkat _TINGKAT; gagal yg pantas dieskalasi -> naik satu
+    tingkat sampai 'berat'. Model yg akhirnya menjawab dicatat di jejak (meta.model)."""
+    tingkat = _TINGKAT.get()
+    jejak = _JEJAK.get()
+    hasil_awal = list(_HASIL_TOOL.get() or [])
+    urutan = list(_TINGKAT_MODEL[_TINGKAT_MODEL.index(tingkat):]) if tingkat in _TINGKAT_MODEL else ["berat"]
+    terakhir = None
+    for t in urutan:
+        model = _model_tingkat(t)
+        if terakhir is not None and model == _model_tingkat(terakhir):
+            continue  # env menyamakan dua tingkat -> tak ada gunanya mengulang model yg sama
+        try:
+            hasil = _call_claude(api_key, model, messages, context)
+        except _ClaudeGagal as e:
+            if not e.eskalasi:
+                raise
+            print(f"  [chat] Claude {t} ({model}) gagal, naik tingkat: {str(e)[:200]}")
+            if jejak is not None:
+                jejak["eskalasi"].append({"tingkat": t, "model": model, "alasan": str(e)[:200]})
+            _HASIL_TOOL.set(list(hasil_awal))  # hasil tool percobaan gagal tidak ikut jadi sumber pemeriksaan
+            terakhir = t
+            continue
+        if jejak is not None:
+            jejak["model"], jejak["tingkat"] = model, t
+        return hasil
+    raise RuntimeError("Claude: semua tingkat model gagal -- "
+                       + " | ".join(x["alasan"] for x in (jejak or {}).get("eskalasi", [])))
 
 
 def _chat_providers() -> list:
@@ -1756,7 +1894,9 @@ def _chat_providers() -> list:
     # Claude duluan: model utama mode analitik (banyak langkah tool + laporan). Kalau gagal
     # (mis. kredit habis / kuota), otomatis lanjut ke provider berikutnya seperti biasa.
     if os.getenv("CLOUDE_API_KEY"):
-        providers.append(("Claude", CLAUDE_MODEL, lambda msgs, ctx: _call_claude(os.getenv("CLOUDE_API_KEY"), CLAUDE_MODEL, msgs, ctx)))
+        # Model per pertanyaan dipilih _pilih_tingkat (lihat _call_chat); CLAUDE_MODEL di sini
+        # hanya label default -- meta.model diisi model yg benar-benar menjawab.
+        providers.append(("Claude", CLAUDE_MODEL, lambda msgs, ctx: _call_claude_berjenjang(os.getenv("CLOUDE_API_KEY"), msgs, ctx)))
     # DeepSeek kedua: model kuat dgn tool calling, cadangan utama bila Claude gagal
     # (mis. kredit habis), sebelum provider yg lebih lemah di alur multi-langkah.
     if os.getenv("DEEPSEEK_API_KEY"):
@@ -2013,6 +2153,7 @@ def _call_chat(messages: List, context: Optional[dict], pengguna: Optional[str] 
     _PERAN.set(peran)
     teks_user = [m.text for m in messages if m.role == "user"]
     _CATATAN.set(_pilih_catatan(teks_user[-1] if teks_user else "", " ".join(teks_user[-3:-1])))
+    tingkat_awal = _pilih_tingkat(teks_user[-1] if teks_user else "", context)
     providers = _chat_providers()
     if hanya_provider:  # paket uji (scripts/uji_chat.py): ukur satu provider, tanpa cadangan
         providers = [p for p in providers if p[0].lower() == hanya_provider.lower()]
@@ -2034,6 +2175,7 @@ def _call_chat(messages: List, context: Optional[dict], pengguna: Optional[str] 
         _HASIL_TOOL.set(list(memori_lama))  # direset per provider: hasil tool provider yg gagal tidak ikut dihitung
         jejak = _jejak_baru()
         _JEJAK.set(jejak)
+        _TINGKAT.set(tingkat_awal)
         try:
             teks, actions = call(messages, context)
         except Exception as e:
@@ -2049,6 +2191,8 @@ def _call_chat(messages: List, context: Optional[dict], pengguna: Optional[str] 
         if instruksi:
             ulang = list(messages) + [SimpleNamespace(role="assistant", text=teks + _catatan_dataset(actions)),
                                       SimpleNamespace(role="user", text="[Pemeriksaan otomatis aplikasi] " + instruksi)]
+            if jejak["tingkat"]:  # Claude: jawaban model kecil tak lolos pemeriksaan -> revisi satu tingkat di atasnya
+                _TINGKAT.set(_naik_tingkat(jejak["tingkat"]))
             try:
                 teks2, actions2 = call(ulang, context)
                 actions = actions + [a for a in actions2 if a not in actions]
@@ -2058,12 +2202,16 @@ def _call_chat(messages: List, context: Optional[dict], pengguna: Optional[str] 
                 print(f"  [chat] revisi {name} gagal: {str(e)[:200]}")
         meta = {
             "provider": name,
-            "model": model,
+            "model": jejak["model"] or model,  # Claude: model tingkat yg benar-benar menjawab
+            "tingkat_model": jejak["tingkat"],  # None utk provider tanpa routing
+            "eskalasi_model": jejak["eskalasi"],
             "cadangan": bool(gagal),
             "gagal_sebelumnya": gagal,
             "durasi_detik": round(time.time() - mulai, 1),
             "token_masuk": jejak["token_masuk"] or None,
             "token_keluar": jejak["token_keluar"] or None,
+            "token_cache_baca": jejak["token_cache_baca"] or None,
+            "token_cache_tulis": jejak["token_cache_tulis"] or None,
             "tools": jejak["tools"],
             "sql": jejak["sql"],
             "direvisi": direvisi,

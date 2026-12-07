@@ -150,11 +150,13 @@ def main():
         r = {"id": b["id"], "kategori": b["kategori"], "pertanyaan": b["pertanyaan"], "lulus": not gagal,
              "gagal": gagal, "durasi_detik": round(time.time() - mulai, 1), "model": meta.get("model"),
              "token_masuk": meta.get("token_masuk"), "token_keluar": meta.get("token_keluar"),
+             "token_cache_baca": meta.get("token_cache_baca"), "tingkat_model": meta.get("tingkat_model"),
              "tools": meta.get("tools", []), "aksi": [a.get("nama") for a in actions], "jawaban": teks[:3000], "galat": galat,
              "direvisi": meta.get("direvisi"), "catatan": meta.get("catatan", []), "sql": meta.get("sql", []),
              "sql_galat": meta.get("sql_galat", [])}
         hasil.append(r)
         print(f"{'LULUS' if r['lulus'] else 'GAGAL'}  {b['id']} [{b['kategori']}] {r['durasi_detik']}s"
+              + (f" {r['tingkat_model']}:{r['model']}" if r["tingkat_model"] else "")
               + (" (direvisi)" if r["direvisi"] else "")
               + ("" if r["lulus"] else "  -> " + "; ".join(gagal)), flush=True)
 
@@ -166,6 +168,7 @@ def main():
         k[1] += 1
     tok_in = sum(r["token_masuk"] or 0 for r in hasil)
     tok_out = sum(r["token_keluar"] or 0 for r in hasil)
+    tok_cache = sum(r.get("token_cache_baca") or 0 for r in hasil)
     model = next((r["model"] for r in hasil if r["model"]), args.provider)
 
     args.keluaran.mkdir(parents=True, exist_ok=True)
@@ -174,7 +177,7 @@ def main():
     dasar.with_suffix(".json").write_text(json.dumps(hasil, ensure_ascii=False, indent=1), encoding="utf-8")
     md = [f"# Uji asisten chat: {args.provider} ({model})", "",
           f"{datetime.now():%d %b %Y %H:%M} · {len(hasil)} pertanyaan · **lulus {n_lulus}/{len(hasil)} "
-          f"({100 * n_lulus / max(1, len(hasil)):.0f}%)** · token masuk {tok_in:,} / keluar {tok_out:,} · "
+          f"({100 * n_lulus / max(1, len(hasil)):.0f}%)** · token masuk {tok_in:,} (dari cache {tok_cache:,}) / keluar {tok_out:,} · "
           f"rata-rata {sum(r['durasi_detik'] for r in hasil) / max(1, len(hasil)):.1f} dtk/pertanyaan", "",
           "| Kategori | Lulus |", "|---|---|"]
     md += [f"| {k} | {v[0]}/{v[1]} |" for k, v in sorted(per_kat.items())]

@@ -10616,8 +10616,9 @@ def _catat_chat_log(pengguna, peran, pertanyaan, meta=None, actions=None, galat=
             cur.execute(
                 "INSERT INTO chat_log (pengguna, peran, pertanyaan, provider, model, cadangan, gagal_sebelumnya, "
                 "durasi_detik, token_masuk, token_keluar, tools, sql_dijalankan, dataset_ids, galat, "
-                "catatan, direvisi, sql_galat) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                "catatan, direvisi, sql_galat, tingkat_model, token_cache_baca, token_cache_tulis) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                "RETURNING id",
                 (
                     pengguna, peran, (pertanyaan or "")[:4000], meta.get("provider"), meta.get("model"),
                     meta.get("cadangan"), json.dumps(meta.get("gagal_sebelumnya") or []),
@@ -10627,6 +10628,7 @@ def _catat_chat_log(pengguna, peran, pertanyaan, meta=None, actions=None, galat=
                      if a.get("nama") == "dataset_tersedia" and (a.get("argumen") or {}).get("dataset_id")],
                     galat,
                     meta.get("catatan") or [], meta.get("direvisi"), meta.get("sql_galat") or [],
+                    meta.get("tingkat_model"), meta.get("token_cache_baca"), meta.get("token_cache_tulis"),
                 ),
             )
             return cur.fetchone()["id"]
@@ -10679,7 +10681,8 @@ def chat(payload: ChatRequest, request: Request):
     log_id = _catat_chat_log(ident.get("username"), peran, pertanyaan, meta, actions)
     # Ke frontend cukup yg perlu ditampilkan; daftar tool/SQL lengkap ada di chat_log.
     tampil = {k: meta.get(k) for k in ("provider", "model", "cadangan", "gagal_sebelumnya",
-                                       "durasi_detik", "token_masuk", "token_keluar")}
+                                       "durasi_detik", "token_masuk", "token_keluar", "tingkat_model",
+                                       "token_cache_baca", "token_cache_tulis")}
     tampil["direvisi"] = bool(meta.get("direvisi"))  # Tahap 3: jawaban diperiksa & diperbaiki otomatis
     tampil["chat_log_id"] = log_id
     # Memori langkah (tool/SQL/cuplikan hasil): disimpan frontend di pesan & dikirim

@@ -37,3 +37,9 @@ ALTER TABLE chat_log ADD COLUMN IF NOT EXISTS nilai           SMALLINT; -- umpan
 ALTER TABLE chat_log ADD COLUMN IF NOT EXISTS komentar        TEXT;     -- alasan 👎 (opsional)
 ALTER TABLE chat_log ADD COLUMN IF NOT EXISTS jawaban_dinilai TEXT;     -- jawaban yg dinilai 👎
 ALTER TABLE chat_log ADD COLUMN IF NOT EXISTS dipelajari_pada TIMESTAMPTZ; -- sudah diolah belajar_catatan_chat.py
+
+-- Routing model & rincian cache (standar pengembangan AI v1.21 §4.2/§4.3, Des 2026):
+-- token_masuk tetap total input (termasuk cache); dua kolom ini rinciannya.
+ALTER TABLE chat_log ADD COLUMN IF NOT EXISTS tingkat_model     TEXT;    -- ringan/sedang/berat (Claude), NULL = tanpa routing
+ALTER TABLE chat_log ADD COLUMN IF NOT EXISTS token_cache_baca  INTEGER; -- token input dibaca dari cache (~0,1x harga)
+ALTER TABLE chat_log ADD COLUMN IF NOT EXISTS token_cache_tulis INTEGER; -- token input ditulis ke cache (~1,25x harga)

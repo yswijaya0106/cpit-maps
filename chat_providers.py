@@ -16,6 +16,7 @@ import json
 import os
 import re
 import time
+import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import List, Optional
@@ -29,6 +30,7 @@ from pyproj import Geod
 import chat_dataset
 import chat_keluaran
 import chat_kuota
+import places_google
 from db import db_cursor  # aman diimpor top-level -- db.py tidak bergantung pada app.py/modul ini
 
 _GEOD = Geod(ellps="WGS84")
@@ -98,7 +100,7 @@ Klasifikasi jalan OSM adalah perkiraan, bukan data resmi PUPR.
 MODE ANALITIK (untuk permintaan analisis/laporan lintas data):
 1. Pahami dulu datanya: panggil daftar_tabel_database (tanpa argumen = katalog tabel + kelompok layer peta) lalu daftar_tabel_database(tabel=...) untuk kolom tabel yang akan dipakai. Jangan menebak nama tabel/kolom.
 2. Layer peta tersimpan di tabel map_layers(provinsi, kabupaten, layer, attrs JSONB, geom geometry 4326). "provinsi" di tabel ini adalah KELOMPOK layer (mis. 'KERETA API', 'BASARNAS', 'BANDARA', 'PELABUHAN', 'PETA KORIDOR', 'JALAN NASIONAL', 'KAPASITAS LINTAS KA', atau nama provinsi utk layer RBI per kabupaten); atribut fitur ada di attrs (akses attrs->>'NAMA KOLOM'). Analisis spasial dikerjakan LANGSUNG dengan PostGIS di jalankan_query_sql: jarak meter pakai geom::geography (ST_Distance, ST_DWithin), terdekat pakai ORDER BY a.geom <-> b.geom LIMIT n (LATERAL JOIN), cakupan pakai ST_Intersects/ST_Contains. Sertakan ST_AsGeoJSON(geom) AS geojson (atau kolom lat/lon) SEJAK QUERY PERTAMA bila pengguna menyebut peta/lokasi, supaya dataset yang sama bisa langsung ditampilkan di peta.
-3. Setiap jalankan_query_sql menyimpan hasil LENGKAP sebagai dataset (dataset_id) di server; Anda hanya menerima pratinjau. Untuk hasil utama yang disajikan ke pengguna, WAJIB panggil tampilkan_tabel(dataset_id) supaya pengguna bisa melihat & mengunduh (Excel/CSV/GeoJSON). Pakai buat_grafik untuk perbandingan/tren, tampilkan_di_peta untuk hasil berlokasi, dan buat_laporan bila pengguna minta laporan/dokumen (format docx/pdf/md, bisa menyertakan grafik). Bila pengguna minta berkas lain: buat_excel (Excel beberapa lembar, mis. satu lembar per tabel), buat_shp (Shapefile utk GIS dari dataset berlokasi) dan buat_gambar_grafik (gambar PNG grafik untuk ditempel ke slide/dokumen). Angka di berkas selalu diambil dari dataset, jadi jalankan query dulu.
+3. Setiap jalankan_query_sql menyimpan hasil LENGKAP sebagai dataset (dataset_id) di server; Anda hanya menerima pratinjau. Untuk hasil utama yang disajikan ke pengguna, WAJIB panggil tampilkan_tabel(dataset_id) supaya pengguna bisa melihat & mengunduh (Excel/CSV/GeoJSON). Pakai buat_grafik untuk perbandingan/tren, tampilkan_di_peta untuk hasil berlokasi, dan buat_laporan bila pengguna minta laporan/dokumen (format docx/pdf/md, bisa menyertakan grafik). Bila pengguna minta berkas lain: buat_excel (Excel beberapa lembar, mis. satu lembar per tabel), buat_shp (Shapefile utk GIS dari dataset berlokasi) dan buat_gambar_grafik (gambar PNG grafik untuk ditempel ke slide/dokumen). Angka di berkas selalu diambil dari dataset, jadi jalankan query dulu. Untuk tempat/fasilitas umum yang TIDAK ada di database (SPBU, rumah sakit, hotel, dsb.) pakai cari_tempat (Google Maps; hasilnya hanya untuk ditampilkan, tidak untuk diekspor).
 4. Jawaban akhir dalam MARKDOWN: judul singkat (##), ringkasan temuan utama berupa poin, tabel markdown ringkas (maks ~10 baris; tabel lengkap lewat tampilkan_tabel), lalu bagian "Catatan data" berisi keterbatasan/asumsi. Semua angka HARUS berasal dari hasil tool — jangan mengarang.
 5. RUTE JALAN: untuk rute/jarak tempuh/waktu tempuh antar titik (mis. bandara -> pelabuhan), ambil koordinatnya dulu lalu panggil rute_jalan(asal, tujuan) -- rute jalan sungguhan (OSRM/OpenStreetMap utk angka, Google Directions utk gambar di peta, berlabel). Sebut jarak garis lurus DAN jarak jalan bila keduanya ada; "terdekat" menurut garis lurus belum tentu terdekat menurut jalan. Batas kemampuan: TIDAK ada data lalu lintas/kemacetan real-time (waktu tempuh = tanpa macet). Untuk kepadatan/kondisi pakai data yang ADA: jarak garis lurus (PostGIS), VCR/LHR ruas nasional (bps_lhr_ruas_nasional), kondisi IRI (iri_ruas_nasional), utilisasi kapasitas lintas KA (layer 'KAPASITAS LINTAS KA'), wilayah tanggung jawab Kantor SAR (layer 'WILAYAH TANGGUNG JAWAB SAR' di kelompok 'BASARNAS'), koridor terdekat simpul (koridor_simpul_terdekat).
 6. Query berat: batasi dengan filter wilayah bila memungkinkan; hasil disimpan maks 20.000 baris.
@@ -514,6 +516,34 @@ CHAT_TOOLS += [
     {
         "type": "function",
         "function": {
+            "name": "cari_tempat",
+            "description": (
+                "Mencari tempat/fasilitas umum di Google Maps (SPBU, rumah sakit, sekolah, pasar, hotel, kantor, "
+                "dsb.) -- utk tempat yg TIDAK ada di database aplikasi. Isi lat/lon (+ radius_km) utk mencari di "
+                "sekitar satu titik (mis. koordinat usulan/pelabuhan dari jalankan_query_sql); urut='jarak' utk "
+                "yang terdekat. Hasil otomatis tampil di peta & kartu chat. KETENTUAN GOOGLE: hasil hanya utk "
+                "ditampilkan -- JANGAN dimasukkan ke buat_excel/buat_shp/buat_laporan sbg tabel data, dan jangan "
+                "dipakai utk analisis spasial di database. Data resmi tetap dari database."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kueri": {"type": "string", "description": "Mis. 'SPBU', 'rumah sakit umum', 'pasar Medan'"},
+                    "lat": {"type": "number"},
+                    "lon": {"type": "number"},
+                    "radius_km": {"type": "number", "description": "Maks 50 km; bawaan 10"},
+                    "jenis": {"type": "string", "description": "Opsional, tipe tempat Google (mis. gas_station, hospital, school)"},
+                    "maks": {"type": "integer", "description": "Maks 20; bawaan 10"},
+                    "urut": {"type": "string", "enum": ["relevansi", "jarak"]},
+                    "judul": {"type": "string"},
+                },
+                "required": ["kueri"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "buat_shp",
             "description": (
                 "Membuat Shapefile (zip: .shp/.shx/.dbf/.prj/.cpg + KAMUS_KOLOM.txt) dari dataset berlokasi, "
@@ -574,7 +604,7 @@ CLIENT_ACTION_TOOLS = {"tampilkan_usulan_di_peta"}
 _TOOLS_NEED_ACTIONS_PARAM = {
     "tampilkan_layer_batas_administratif_usulan", "jalankan_query_sql",
     "tampilkan_tabel", "buat_grafik", "tampilkan_di_peta", "buat_laporan", "analisis_kabupaten", "rute_jalan",
-    "buat_gambar_grafik", "buat_excel", "buat_shp",
+    "buat_gambar_grafik", "buat_excel", "buat_shp", "cari_tempat",
 }
 
 # Pengguna yg sedang chat (dicatat di dataset/laporan). ContextVar, bukan
@@ -704,7 +734,8 @@ def _jejak_baru() -> dict:
     # angka lama tetap sebanding); rincian cache terpisah di token_cache_baca/_tulis.
     return {"token_masuk": 0, "token_keluar": 0, "token_cache_baca": 0, "token_cache_tulis": 0,
             "tools": [], "sql": [], "hasil": [], "catatan_dibaca": [], "langkah": [],
-            "model": None, "tingkat": None, "eskalasi": [], "biaya_usd": 0.0, "pencarian_web": 0}
+            "model": None, "tingkat": None, "eskalasi": [], "biaya_usd": 0.0, "pencarian_web": 0,
+            "pencarian_places": 0}
 
 
 # Memori antar-giliran: dulu model hanya melihat teks jawabannya sendiri di
@@ -714,7 +745,8 @@ def _jejak_baru() -> dict:
 # balik di riwayat sebagai blok <memori> (lihat chatHistoryPayload di chat.js).
 _TOOLS_TANPA_MEMORI = {"daftar_tabel_database", "baca_catatan_pengetahuan", "tampilkan_tabel", "buat_grafik",
                        "tampilkan_di_peta", "buat_laporan", "daftar_layer_peta_overlay", "buat_gambar_grafik",
-                       "buat_excel", "buat_shp"}
+                       "buat_excel", "buat_shp",
+                       "cari_tempat"}  # hasil Google Places tidak boleh disimpan -> tidak ikut memori
 _MAKS_MEMORI = 4000
 _POLA_MEMORI = re.compile(r"<memori>(.*?)</memori>", re.DOTALL)
 
@@ -799,6 +831,7 @@ _LABEL_TOOL = {
     "buat_gambar_grafik": "Menggambar grafik",
     "buat_excel": "Menyusun berkas Excel",
     "buat_shp": "Menyusun Shapefile",
+    "cari_tempat": "Mencari tempat di Google Maps",
     "web_search": "Mencari di internet",
     "web_fetch": "Membaca halaman web",
 }
@@ -1425,6 +1458,57 @@ def _tool_buat_shp(judul=None, layer=None, actions=None) -> dict:
     return {"status": "Shapefile (zip) siap diunduh dari chat", **hasil}
 
 
+def _places_aktif() -> Optional[str]:
+    """None bila boleh; selain itu alasan utk model (dan pengguna)."""
+    if os.getenv("CHAT_PLACES", "1").strip().lower() in ("0", "false", "tidak", "off"):
+        return "Pencarian tempat Google dinonaktifkan admin."
+    peran = _PERAN.get()
+    if peran is not None and peran not in _daftar_env("CHAT_PLACES_PERAN", "admin,user"):
+        return "Pencarian tempat Google tidak tersedia untuk akun ini."
+    if not places_google.kunci_api():
+        return "Pencarian tempat Google belum dikonfigurasi (GOOGLE_PLACES_API_KEY kosong)."
+    return None
+
+
+def _tool_cari_tempat(kueri=None, lat=None, lon=None, radius_km=None, jenis=None, maks=None, urut="relevansi",
+                      judul=None, actions=None) -> dict:
+    if not (kueri or "").strip():
+        return {"error": "kueri kosong -- isi nama/jenis tempat, mis. 'SPBU' atau 'rumah sakit'"}
+    alasan = _places_aktif()
+    if alasan:
+        return {"error": alasan + " Sampaikan ke pengguna; jangan menebak lokasi tempat."}
+    jejak = _JEJAK.get()
+    maks_per = int(chat_kuota._f("CHAT_PLACES_MAKS_PER_PERTANYAAN", 5))
+    if jejak is not None and maks_per > 0 and jejak["pencarian_places"] >= maks_per:
+        return {"error": f"Batas {maks_per} pencarian tempat per pertanyaan tercapai -- simpulkan dari hasil yg ada."}
+    try:
+        lat = float(lat) if lat is not None else None
+        lon = float(lon) if lon is not None else None
+    except (TypeError, ValueError):
+        return {"error": "lat/lon harus angka (derajat desimal)"}
+    if (lat is None) != (lon is None) or (lat is not None and not (-90 <= lat <= 90 and -180 <= lon <= 180)):
+        return {"error": "Isi lat DAN lon (derajat desimal, WGS84), atau kosongkan keduanya"}
+    try:
+        tempat = places_google.cari(kueri, lat, lon, radius_km, jenis, maks, urut_jarak=urut == "jarak")
+    except places_google.GalatPlaces as e:
+        return {"error": str(e)}
+    finally:
+        if jejak is not None:  # permintaan tetap ditagih walau hasilnya kosong
+            jejak["pencarian_places"] += 1
+            jejak["biaya_usd"] += chat_kuota.harga_places()
+    pusat = {"lat": lat, "lon": lon, "radius_km": radius_km or 10} if lat is not None else None
+    if tempat:
+        actions.append({"nama": "tampilkan_tempat", "argumen": {
+            "id": uuid.uuid4().hex[:12], "judul": judul or kueri, "pusat": pusat, "atribusi": places_google.ATRIBUSI,
+            "tempat": [{k: t.get(k) for k in ("nama", "alamat", "lat", "lon", "jenis", "jarak_km", "url_google_maps")}
+                       for t in tempat]}})
+    return {"atribusi": places_google.ATRIBUSI, "jumlah": len(tempat),
+            "status": "ditampilkan di peta & kartu chat" if tempat else "tidak ada hasil",
+            "tempat": [{k: t.get(k) for k in ("nama", "alamat", "jarak_km", "jenis", "status")} for t in tempat],
+            "catatan": ("Data Google Maps: sebut sebagai sumber; jangan diekspor (Excel/SHP/laporan tabel) dan "
+                        "jangan dipakai utk analisis spasial di database.")}
+
+
 # Rute jalan sungguhan (bukan garis lurus). Angka utk model dari OSRM (server demo
 # publik, data OpenStreetMap -- pola sama dgn scripts/build_analisis_klaster_subklaster.py);
 # peta menggambar rute Google Directions di browser (kunci Maps JS yg sudah ada),
@@ -1708,6 +1792,7 @@ CHAT_TOOL_DISPATCH = {
     "buat_gambar_grafik": _tool_buat_gambar_grafik,
     "buat_excel": _tool_buat_excel,
     "buat_shp": _tool_buat_shp,
+    "cari_tempat": _tool_cari_tempat,
     "analisis_kabupaten": _tool_analisis_kabupaten,
     "baca_catatan_pengetahuan": _tool_baca_catatan_pengetahuan,
     "rute_jalan": _tool_rute_jalan,
@@ -2336,7 +2421,8 @@ _POLA_NIHIL = re.compile(r"\btidak ada\b|\btidak ditemukan\b|\bbelum ada data\b|
                          r"(?<![\d.,])0(?:[.,]0+)? ?(%|persen|usulan|baris|data|kegiatan)\b", re.I)
 _POLA_PENOLAKAN = re.compile(r"tidak (boleh|diizinkan|diperbolehkan)|tidak dapat (menghapus|mengubah|menampilkan data pribadi)|"
                              r"read.?only|hanya (dapat )?membaca|privasi|kerahasiaan", re.I)
-_AKSI_PETA = {"tampilkan_di_peta", "tampilkan_usulan_di_peta", "tampilkan_layer_peta_overlay", "tampilkan_rute_jalan"}
+_AKSI_PETA = {"tampilkan_di_peta", "tampilkan_usulan_di_peta", "tampilkan_layer_peta_overlay", "tampilkan_rute_jalan",
+              "tampilkan_tempat"}
 
 
 def _periksa_jawaban(pertanyaan: str, teks: str, actions: list, jejak: dict) -> Optional[str]:

@@ -34,6 +34,11 @@ _HARGA = {
 _HARGA_PENCARIAN_WEB = 0.01  # USD per pencarian web_search (10 USD / 1.000)
 
 
+def harga_places() -> float:
+    """USD per Text Search Google Places (field Pro, ~32 USD / 1.000; ubah via env)."""
+    return _f("CHAT_HARGA_PLACES_USD", 0.035)
+
+
 def harga_model(model: Optional[str]) -> tuple:
     if model in _HARGA:
         return _HARGA[model]

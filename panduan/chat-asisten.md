@@ -204,6 +204,21 @@
   reported as cut off (server restart). The tab stores the job id in
   sessionStorage and resumes waiting after a reload. Answer text is not
   streamed token by token: answers are checked/revised before delivery.
+  **Places ([places_google.py](../places_google.py), 7 Dec 2026):** tool
+  `cari_tempat` → Places API (New) Text Search (`pageSize` ≤ 20, `languageCode`
+  id, `regionCode` ID, `locationBias` circle ≤ 50 km, `rankPreference`
+  DISTANCE when `urut=jarak`; minimal Pro field mask). Results outside the
+  radius are dropped (bias is not a restriction). Google's Places policies
+  shape it: results are **display-only** (action `tampilkan_tempat` → card with
+  "Google Maps" attribution + markers on the Google base map, same chat-layer
+  zoom/hide mechanism), never stored as a chat dataset (no Excel/CSV/SHP),
+  excluded from `<memori>`, and the model gets names/addresses/distances but
+  no coordinates (so they can't be fed into spatial analysis or OSRM routing;
+  each place links to Google Maps instead). Env: `GOOGLE_PLACES_API_KEY`
+  (server key; falls back to `GOOGLE_MAPS_API_KEY`, which Google rejects if it
+  is referrer-restricted), `CHAT_PLACES` (on), `CHAT_PLACES_PERAN`
+  (`admin,user`), `CHAT_PLACES_MAKS_PER_PERTANYAAN` (5), `CHAT_HARGA_PLACES_USD`
+  (0.035, added to `biaya_usd` per request, also on errors).
   **DeepSeek (7 Oct 2026)** is second: OpenAI-compatible
   (`api.deepseek.com/chat/completions`) via `_call_openai_compatible`, default
   `deepseek-v4-pro` (`deepseek-flash` is cheaper). Thinking mode is on by

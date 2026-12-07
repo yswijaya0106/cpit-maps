@@ -286,6 +286,21 @@ function chatCardHtml(action, msgIdx, actIdx) {
       <button type="button" class="chat-dl" data-act="toggle"><i class="bi bi-eye-slash"></i> <span>Sembunyikan</span></button>
     </div>`;
   }
+  if (action.nama === "tampilkan_tempat") {
+    // Hasil Google Places (places_google.py): hanya tampil -- tanpa unduhan (ketentuan Google), atribusi wajib.
+    const baris = (a.tempat || []).map((t) => `<div class="chat-rute-item"><span><strong>${escapeHtml(t.nama)}</strong>`
+      + `${t.jarak_km != null ? ` — ${chatFmt(t.jarak_km)} km` : ""}<br><small>${escapeHtml(t.alamat || "")}</small></span>`
+      + (t.url_google_maps ? `<a class="chat-dl" href="${escapeHtml(t.url_google_maps)}" target="_blank" rel="noopener"><i class="bi bi-google"></i> Buka</a>` : "")
+      + `</div>`).join("");
+    return `<div class="chat-card" data-card="peta" data-key="${key}" data-id="tempat-${escapeHtml(a.id || "")}">
+      <div class="chat-card-head"><i class="bi bi-geo-alt"></i> <span>${escapeHtml(a.judul || "Tempat")} — ${(a.tempat || []).length} tempat</span></div>
+      <div class="chat-card-body">${baris}</div>
+      <div class="chat-card-foot">
+        <button type="button" class="chat-dl" data-act="zoom"><i class="bi bi-zoom-in"></i> Zoom</button>
+        <button type="button" class="chat-dl" data-act="toggle"><i class="bi bi-eye-slash"></i> <span>Sembunyikan</span></button>
+        <span class="chat-atribusi-google">${escapeHtml(a.atribusi || "Google Maps")}</span></div>
+    </div>`;
+  }
   if (action.nama === "tampilkan_rute_jalan") {
     const asal = a.asal || {};
     const baris = (a.tujuan || []).map((t) => {
@@ -485,6 +500,45 @@ async function chatTampilkanDiPeta(a) {
     data, bounds, judul: a.judul || "Hasil analisis asisten", kolomWarna: a.kolom_warna || null,
     kolomLabel: a.kolom_label || null, warnaKat, warna: CHAT_LAYER_PALET[0],
     jenis: Object.entries(jenisN).sort((x, y) => y[1] - x[1])[0][0], jumlah: fc.features.length,
+  };
+  renderChatMessages();
+  chatLayerBerubah();
+}
+
+// Hasil cari_tempat (Google Places) sbg layer chat biasa: kartu "peta" yg sama (zoom/sembunyikan, legenda).
+function chatTampilkanTempat(a) {
+  if (!state.map || !a.id || !(a.tempat || []).length) return;
+  state.chatLayers = state.chatLayers || {};
+  Object.values(state.chatLayers).forEach((l) => l.data.setMap(null));
+  const warna = CHAT_LAYER_PALET[1];
+  const data = new google.maps.Data({ map: state.map });
+  data.addGeoJson({ type: "FeatureCollection", features: a.tempat.map((t) => ({
+    type: "Feature", geometry: { type: "Point", coordinates: [t.lon, t.lat] },
+    properties: { nama: t.nama, alamat: t.alamat, jarak_km: t.jarak_km, url: t.url_google_maps } })) });
+  const banyak = a.tempat.length > 25;
+  data.setStyle((f) => ({
+    icon: { path: google.maps.SymbolPath.CIRCLE, scale: 6, fillColor: warna, fillOpacity: 0.95, strokeColor: "#fff",
+      strokeWeight: 1.5, labelOrigin: new google.maps.Point(0, -2.8) },
+    label: banyak ? null : chatLabelTitik(f.getProperty("nama")), zIndex: 60,
+  }));
+  const info = new google.maps.InfoWindow();
+  data.addListener("click", (e) => {
+    const f = e.feature;
+    const jarak = f.getProperty("jarak_km") != null ? `<div>${chatFmt(f.getProperty("jarak_km"))} km dari titik pusat</div>` : "";
+    const url = f.getProperty("url");
+    info.setContent(`<div class="chat-map-info"><strong>${escapeHtml(f.getProperty("nama"))}</strong>`
+      + `<div>${escapeHtml(f.getProperty("alamat") || "")}</div>${jarak}`
+      + (url ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">Buka di Google Maps</a>` : "") + `</div>`);
+    info.setPosition(e.latLng);
+    info.open(state.map);
+  });
+  const bounds = new google.maps.LatLngBounds();
+  a.tempat.forEach((t) => bounds.extend({ lat: t.lat, lng: t.lon }));
+  if (a.pusat) bounds.extend({ lat: a.pusat.lat, lng: a.pusat.lon });
+  if (!bounds.isEmpty()) state.map.fitBounds(bounds, 60);
+  state.chatLayers[`tempat-${a.id}`] = {
+    data, bounds, judul: `${a.judul || "Tempat"} (Google Maps)`, kolomWarna: null, kolomLabel: "nama",
+    warnaKat: {}, warna, jenis: "titik", jumlah: a.tempat.length,
   };
   renderChatMessages();
   chatLayerBerubah();
@@ -918,6 +972,7 @@ const CHAT_CLIENT_ACTIONS = {
   },
   tampilkan_di_peta: (args) => { chatTampilkanDiPeta(args || {}).catch((e) => console.error(e)); },
   tampilkan_rute_jalan: (args) => { chatTampilkanRuteJalan(args || {}).catch((e) => console.error(e)); },
+  tampilkan_tempat: (args) => chatTampilkanTempat(args || {}),
   // analisis_kabupaten (chat_providers.py): ruas usulan IJD kab/kota itu dipilih (multi-select) & peta di-zoom.
   tampilkan_usulan_kabupaten: (args) => { chatTampilkanUsulanKabupaten(args || {}).catch((e) => console.error(e)); },
   zoom_ke_bbox: (args) => {

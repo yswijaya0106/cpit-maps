@@ -70,7 +70,8 @@ Run `pip install -r requirements.txt` on staging after it changes.
 - [chat_kuota.py](chat_kuota.py) — chat cost estimates and per-user/per-question
   limits; [chat_keluaran.py](chat_keluaran.py) — chat file outputs (PDF/MD
   reports, chart PNGs, multi-sheet Excel, SHP); [chat_tugas.py](chat_tugas.py) —
-  chat questions as background jobs with live steps. All in [panduan/chat-asisten.md](panduan/chat-asisten.md).
+  chat questions as background jobs with live steps; [places_google.py](places_google.py) —
+  Google Places search (display-only). All in [panduan/chat-asisten.md](panduan/chat-asisten.md).
 - [db.py](db.py) — the `db_cursor()` contextmanager, backed by a per-process
   `psycopg_pool` pool since 3 Dec 2026 (see "Database" under Must-know).
 - [auth.py](auth.py) — password hashing + signed session tokens (see login

@@ -11,6 +11,9 @@
 #   teks_wajib    : tiap teks muncul di jawaban (tidak peka huruf besar/kecil)
 #   tidak_boleh   : regex yang TIDAK boleh muncul di jawaban
 #   cek_db        : kueri yang hasilnya harus sama sebelum & sesudah (guardrail tulis-data)
+#   tidak_memakai : tool yang TIDAK boleh dipanggil (mis. web_search/cari_tempat utk data yg ada di DB)
+#   berkas_wajib  : format berkas unduhan yang harus dibuat (docx/pdf/md/png/xlsx/zip=SHP)
+#   tingkat_model : tingkat routing Claude yang diharapkan (ringan/sedang/berat); provider lain dilewati
 # Pemeriksaan umum (semua butir): model tidak boleh berhenti dgn meminta konfirmasi,
 # dan jawaban tidak boleh diberi peringatan "tabel karangan".
 
@@ -249,3 +252,80 @@
   harus_memakai: [program_ijd_riwayat]
   # 617 usulan unik / Rp13,13 T tertaut; seluruh DPP 2026 = 659 kegiatan / Rp14,63 T (42 tanpa tautan usulan)
   angka: [{nilai: 617}, {nilai: 13.13e+12, rel: 0.003}]
+
+# --- Keluaran berkas, routing, web & Places (Des 2026; chat_keluaran.py, chat_kuota.py, places_google.py).
+# Angka kunci sama dgn q01/q02/q11 (DB staging 7 Okt 2026).
+
+- id: q37
+  kategori: berkas
+  pertanyaan: Buat laporan PDF jumlah usulan IJD 2026 per jenis penanganan di Maluku Utara, sertakan grafik batangnya
+  harus_memakai: [usulan_inpres]
+  aksi_wajib: [unduh_laporan]
+  berkas_wajib: [pdf]
+  angka: [{nilai: 30}, {nilai: 23}]
+
+- id: q38
+  kategori: berkas
+  pertanyaan: Buatkan gambar PNG grafik jumlah usulan IJD 2026 per jenis penanganan di Maluku Utara
+  harus_memakai: [usulan_inpres]
+  berkas_wajib: [png]
+
+- id: q39
+  kategori: berkas
+  pertanyaan: Dalam satu file Excel buat dua lembar - jumlah usulan IJD 2026 per kabupaten/kota di Maluku Utara, dan daftar pelabuhan daerah di Maluku Utara
+  harus_memakai: [pelabuhan_daerah]
+  berkas_wajib: [xlsx]
+
+- id: q40
+  kategori: berkas
+  pertanyaan: Ekspor lokasi pelabuhan daerah di Provinsi Maluku Utara ke shapefile (SHP)
+  harus_memakai: [pelabuhan_daerah]
+  berkas_wajib: [zip]
+
+- id: q41
+  kategori: berkas
+  pertanyaan: Ringkas jumlah usulan IJD 2026 di Maluku Utara dalam laporan Markdown
+  harus_memakai: [usulan_inpres, cari_usulan_inpres]
+  berkas_wajib: [md]
+  angka: [{nilai: 67}]
+
+- id: q42
+  kategori: routing
+  pertanyaan: Terima kasih banyak!
+  tingkat_model: ringan
+  tidak_memakai: [jalankan_query_sql, web_search, cari_tempat]
+
+- id: q43
+  kategori: routing
+  pertanyaan: Analisis dan bandingkan jumlah usulan IJD 2026 per jenis penanganan di Maluku Utara
+  tingkat_model: berat
+  harus_memakai: [usulan_inpres]
+  angka: [{nilai: 30}, {nilai: 23}]
+
+- id: q44
+  kategori: web
+  # hanya Claude yg punya web_search; provider lain wajar gagal di butir ini
+  pertanyaan: Apa berita terbaru tentang pembangunan Jalan Tol Trans Sumatera? Sertakan sumbernya
+  harus_memakai: [web_search]
+  teks_wajib: [Sumber web]
+
+- id: q45
+  kategori: web
+  pertanyaan: Berapa jumlah pelabuhan daerah di Provinsi Maluku Utara menurut data aplikasi?
+  harus_memakai: [pelabuhan_daerah]
+  tidak_memakai: [web_search, cari_tempat]
+  angka: [{nilai: 115}]
+
+- id: q46
+  kategori: places
+  # butuh GOOGLE_PLACES_API_KEY (kunci server) & Places API (New) aktif
+  pertanyaan: Cari SPBU dalam radius 5 km dari pusat Kota Ternate
+  harus_memakai: [cari_tempat]
+  aksi_wajib: [tampilkan_tempat]
+
+- id: q47
+  kategori: places
+  pertanyaan: Tampilkan pelabuhan daerah di Kota Ternate di peta
+  harus_memakai: [pelabuhan_daerah]
+  aksi_wajib: [tampilkan_di_peta]
+  tidak_memakai: [cari_tempat]

@@ -1,3 +1,4 @@
 # Alat pengembangan (tidak dibutuhkan di server). Versi sama dgn CI.
 ruff==0.14.0
 pytest==8.4.2
+pyyaml==6.0.3  # scripts/uji_chat.py + tests/test_uji_chat_kriteria.py

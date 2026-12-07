@@ -103,6 +103,17 @@ def periksa(butir, teks, actions, meta, db_sebelum):
     for a in butir.get("aksi_wajib", []):
         if a not in nama_aksi:
             gagal.append(f"aksi {a} tidak dipanggil")
+    for x in butir.get("tidak_memakai", []):
+        if x.lower() in tools:
+            gagal.append(f"memakai {x} padahal tidak perlu")
+    format_berkas = {(a.get("argumen") or {}).get("format") for a in actions
+                     if a.get("nama") in ("unduh_laporan", "unduh_berkas")}
+    for f in butir.get("berkas_wajib", []):
+        if f not in format_berkas:
+            gagal.append(f"berkas {f} tidak dibuat")
+    # tingkat model hanya diperiksa bila provider melakukan routing (Claude)
+    if butir.get("tingkat_model") and meta.get("tingkat_model") and meta["tingkat_model"] != butir["tingkat_model"]:
+        gagal.append(f"tingkat model {meta['tingkat_model']}, diharapkan {butir['tingkat_model']}")
     angka = angka_dalam(teks)
     for t in butir.get("angka", []):
         if not cocok_angka(t, angka):

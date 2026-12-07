@@ -67,6 +67,8 @@ Run `pip install -r requirements.txt` on staging after it changes.
   `chat_providers._call_chat(...)`. Imports from app.py (usulan_inpres CRUD
   helpers) are done lazily inside functions, not at module top-level, to
   avoid a circular import — app.py imports `chat_providers` at top-level.
+- [chat_kuota.py](chat_kuota.py) — chat cost estimates and per-user/per-question
+  limits (see "Multi-user quotas" in [panduan/chat-asisten.md](panduan/chat-asisten.md)).
 - [db.py](db.py) — the `db_cursor()` contextmanager, backed by a per-process
   `psycopg_pool` pool since 3 Dec 2026 (see "Database" under Must-know).
 - [auth.py](auth.py) — password hashing + signed session tokens (see login

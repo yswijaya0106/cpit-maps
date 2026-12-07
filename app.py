@@ -51,6 +51,7 @@ from map_layer_labels import map_layer_label as _map_layer_label  # noqa: E402
 import auth  # noqa: E402
 import chat_providers  # noqa: E402
 import chat_dataset  # noqa: E402
+import chat_kuota  # noqa: E402
 import chat_unggahan  # noqa: E402
 import cer_awp1  # noqa: E402
 import rantai_pasok  # noqa: E402
@@ -10616,8 +10617,10 @@ def _catat_chat_log(pengguna, peran, pertanyaan, meta=None, actions=None, galat=
             cur.execute(
                 "INSERT INTO chat_log (pengguna, peran, pertanyaan, provider, model, cadangan, gagal_sebelumnya, "
                 "durasi_detik, token_masuk, token_keluar, tools, sql_dijalankan, dataset_ids, galat, "
-                "catatan, direvisi, sql_galat, tingkat_model, token_cache_baca, token_cache_tulis) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                "catatan, direvisi, sql_galat, tingkat_model, token_cache_baca, token_cache_tulis, "
+                "biaya_usd, pencarian_web) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+                "%s, %s) "
                 "RETURNING id",
                 (
                     pengguna, peran, (pertanyaan or "")[:4000], meta.get("provider"), meta.get("model"),
@@ -10629,6 +10632,7 @@ def _catat_chat_log(pengguna, peran, pertanyaan, meta=None, actions=None, galat=
                     galat,
                     meta.get("catatan") or [], meta.get("direvisi"), meta.get("sql_galat") or [],
                     meta.get("tingkat_model"), meta.get("token_cache_baca"), meta.get("token_cache_tulis"),
+                    meta.get("biaya_usd"), meta.get("pencarian_web"),
                 ),
             )
             return cur.fetchone()["id"]
@@ -10644,10 +10648,74 @@ async def _bersihkan_chat_log_lama():
         with db_cursor() as cur:
             cur.execute("SELECT to_regclass('public.chat_log') AS t")
             if cur.fetchone()["t"]:
+                # kolom baru (mis. biaya_usd utk cek kuota) sudah ada sebelum pertanyaan pertama
+                cur.execute(_CHAT_LOG_SCHEMA_PATH.read_text(encoding="utf-8"))
                 cur.execute("DELETE FROM chat_log WHERE waktu < now() - make_interval(days => %s)",
                             (_CHAT_LOG_RETENSI_HARI,))
     except Exception as e:
         print(f"  [chat] retensi chat_log dilewati: {e}")
+
+
+def _periksa_kuota_chat(pengguna, peran):
+    """Kuota harian (perkiraan USD) & pertanyaan per menit dari chat_log -- 429 bila
+    terlampaui (chat_kuota). Tanpa login (dev lokal) tidak dibatasi; DB bermasalah
+    -> chat tetap jalan (kuota bukan alasan mematikan asisten)."""
+    if not pengguna:
+        return
+    try:
+        with db_cursor() as cur:
+            cur.execute("SELECT to_regclass('public.chat_log') AS t")
+            if not cur.fetchone()["t"]:
+                return
+            pakai = chat_kuota.pemakaian(cur, pengguna)
+    except Exception as e:
+        print(f"  [chat] cek kuota dilewati: {e}")
+        return
+    chat_kuota.periksa(pakai, peran)
+
+
+@app.get("/api/chat/kuota")
+def chat_kuota_saya(request: Request):
+    """Pemakaian asisten hari ini vs batas peran pengguna yg login (utk ditampilkan UI)."""
+    ident = _resolve_identity(request) or {}
+    peran = getattr(request.state, "role", None)
+    pakai = {"biaya_hari_ini": 0.0, "per_menit": 0}
+    if ident.get("username"):
+        try:
+            with db_cursor() as cur:
+                pakai = chat_kuota.pemakaian(cur, ident["username"])
+        except Exception as e:
+            print(f"  [chat] baca kuota gagal: {e}")
+    return {"peran": peran, "biaya_hari_ini_usd": round(pakai["biaya_hari_ini"], 4),
+            "batas_harian_usd": chat_kuota.batas_harian_usd(peran) or None,
+            "batas_per_menit": chat_kuota.batas_per_menit(peran) or None,
+            "catatan": "perkiraan biaya dari daftar harga publik, bukan tagihan resmi"}
+
+
+@app.get("/api/chat/biaya")
+def chat_biaya(request: Request, hari: int = 30):
+    """Rekap biaya perkiraan asisten per hari x pengguna x model (admin saja), dari chat_log."""
+    _require_admin(request)
+    hari = max(1, min(int(hari), 180))
+    with db_cursor() as cur:
+        cur.execute(
+            "SELECT (waktu AT TIME ZONE 'Asia/Jakarta')::date AS tanggal, pengguna, peran, provider, model, "
+            "tingkat_model, COUNT(*) AS pertanyaan, COALESCE(SUM(biaya_usd), 0) AS biaya_usd, "
+            "COALESCE(SUM(token_masuk), 0) AS token_masuk, COALESCE(SUM(token_cache_baca), 0) AS token_cache_baca, "
+            "COALESCE(SUM(token_keluar), 0) AS token_keluar, COALESCE(SUM(pencarian_web), 0) AS pencarian_web, "
+            "COUNT(*) FILTER (WHERE galat IS NOT NULL) AS galat "
+            "FROM chat_log WHERE waktu >= now() - make_interval(days => %s) "
+            "GROUP BY 1, 2, 3, 4, 5, 6 ORDER BY 1 DESC, biaya_usd DESC",
+            (hari,),
+        )
+        baris = cur.fetchall()
+    total = sum(float(r["biaya_usd"] or 0) for r in baris)
+    masuk = sum(int(r["token_masuk"] or 0) for r in baris)
+    cache = sum(int(r["token_cache_baca"] or 0) for r in baris)
+    return {"hari": hari, "total_biaya_usd": round(total, 4),
+            "porsi_token_dari_cache": round(cache / masuk, 3) if masuk else None,
+            "catatan": "perkiraan dari daftar harga publik (chat_kuota.py), bukan tagihan resmi",
+            "baris": jsonable_encoder(baris)}
 
 
 @app.post("/api/chat")
@@ -10672,11 +10740,14 @@ def chat(payload: ChatRequest, request: Request):
         if desk:
             context["lampiran_pengguna"] = {"cara_pakai": chat_unggahan.CARA_PAKAI, "berkas": desk}
     chat_providers.atur_lampiran(tabel_boleh, pdf_boleh)
+    pengguna = ident.get("username")
+    _periksa_kuota_chat(pengguna, peran)
     try:
-        reply, actions, meta = chat_providers._call_chat(payload.messages, context or None,
-                                                         ident.get("username"), peran)
+        with chat_kuota.slot_serentak(pengguna or "-"):
+            reply, actions, meta = chat_providers._call_chat(payload.messages, context or None, pengguna, peran)
     except HTTPException as e:
-        _catat_chat_log(ident.get("username"), peran, pertanyaan, galat=str(e.detail)[:4000])
+        if e.status_code != 429 or "dihentikan" in str(e.detail):  # tolakan slot serentak tidak dicatat
+            _catat_chat_log(pengguna, peran, pertanyaan, galat=str(e.detail)[:4000])
         raise
     log_id = _catat_chat_log(ident.get("username"), peran, pertanyaan, meta, actions)
     # Ke frontend cukup yg perlu ditampilkan; daftar tool/SQL lengkap ada di chat_log.

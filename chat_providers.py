@@ -27,6 +27,7 @@ from fastapi.encoders import jsonable_encoder
 from pyproj import Geod
 
 import chat_dataset
+import chat_kuota
 from db import db_cursor  # aman diimpor top-level -- db.py tidak bergantung pada app.py/modul ini
 
 _GEOD = Geod(ellps="WGS84")
@@ -134,7 +135,9 @@ CHAT_SEARCH_AVAILABLE_NOTE = (
     "pencarian web untuk itu, dan sebutkan bahwa jawabannya berasal dari hasil pencarian internet, bukan "
     "data resmi aplikasi ini. JANGAN pakai pencarian web untuk hal yang sebenarnya ADA di database (jumlah "
     "penduduk, data BPS, skor IJD, dsb.) — itu jawabannya lewat jalankan_query_sql/hitung_skor_ijd_usulan, "
-    "BUKAN web search."
+    "BUKAN web search. JANGAN memasukkan data internal aplikasi atau data pribadi ke kata kunci pencarian. "
+    "Setiap fakta dari web wajib disertai sumbernya (judul + URL) dan ditandai \"sumber web, belum "
+    "diverifikasi\"."
 )
 CHAT_SEARCH_UNAVAILABLE_NOTE = (
     " Anda TIDAK punya akses pencarian internet saat ini — bila pengguna bertanya hal yang BENAR-BENAR di "
@@ -619,7 +622,7 @@ def _jejak_baru() -> dict:
     # angka lama tetap sebanding); rincian cache terpisah di token_cache_baca/_tulis.
     return {"token_masuk": 0, "token_keluar": 0, "token_cache_baca": 0, "token_cache_tulis": 0,
             "tools": [], "sql": [], "hasil": [], "catatan_dibaca": [], "langkah": [],
-            "model": None, "tingkat": None, "eskalasi": []}
+            "model": None, "tingkat": None, "eskalasi": [], "biaya_usd": 0.0, "pencarian_web": 0}
 
 
 # Memori antar-giliran: dulu model hanya melihat teks jawabannya sendiri di
@@ -659,14 +662,43 @@ def _memori_jawaban(jejak: dict) -> str:
     return teks if len(teks) <= _MAKS_MEMORI else teks[:_MAKS_MEMORI] + "\n- …(dipotong)"
 
 
-def _catat_token(masuk, keluar, cache_baca=0, cache_tulis=0):
-    """masuk = total token input (sudah termasuk cache_baca + cache_tulis)."""
+def _catat_token(masuk, keluar, cache_baca=0, cache_tulis=0, model=None, pencarian_web=0):
+    """masuk = total token input (sudah termasuk cache_baca + cache_tulis). Biaya
+    perkiraan (chat_kuota) ikut diakumulasi -> kuota harian & batas per pertanyaan."""
     j = _JEJAK.get()
     if j is not None:
         j["token_masuk"] += int(masuk or 0)
         j["token_keluar"] += int(keluar or 0)
         j["token_cache_baca"] += int(cache_baca or 0)
         j["token_cache_tulis"] += int(cache_tulis or 0)
+        j["pencarian_web"] += int(pencarian_web or 0)
+        j["biaya_usd"] += chat_kuota.biaya_usd(model, masuk, keluar, cache_baca, cache_tulis, pencarian_web)
+
+
+# Batas per SATU pertanyaan (standar AI A10): waktu sejak pertanyaan masuk & biaya
+# perkiraan semua provider/percobaan. Dicek di awal tiap putaran tool.
+_MULAI = contextvars.ContextVar("chat_mulai", default=None)
+_BIAYA_SEBELUMNYA = contextvars.ContextVar("chat_biaya_sebelumnya", default=0.0)  # provider yg gagal
+_PESAN_BATAS = ("[Aplikasi] Batas {alasan} untuk satu pertanyaan sudah tercapai. JANGAN memanggil fungsi "
+                "lagi: simpulkan sekarang dari data yang sudah didapat, dan sebutkan bahwa analisisnya "
+                "dihentikan lebih awal sehingga mungkin belum lengkap.")
+
+
+class _BatasPertanyaan(RuntimeError):
+    """Batas waktu/biaya satu pertanyaan habis di provider tanpa jalur 'simpulkan
+    sekarang' -- _call_chat TIDAK mencoba provider lain (akan sama-sama habis)."""
+
+
+def _batas_habis() -> Optional[str]:
+    mulai = _MULAI.get()
+    batas_detik = chat_kuota.batas_detik_pertanyaan()
+    if mulai is not None and batas_detik > 0 and time.time() - mulai > batas_detik:
+        return f"waktu ({batas_detik:.0f} detik)"
+    j = _JEJAK.get()
+    batas_usd = chat_kuota.batas_usd_pertanyaan()
+    if j is not None and batas_usd > 0 and _BIAYA_SEBELUMNYA.get() + j["biaya_usd"] >= batas_usd:
+        return f"biaya (perkiraan US${batas_usd:.2f})"
+    return None
 _TOOLS_PENILAIAN = {"hitung_skor_ijd_usulan"}
 _TABEL_PENILAIAN = re.compile(r"\b(penilaian_bappenas_ai|cer_awp1_koridor)\b", re.IGNORECASE)
 
@@ -1519,13 +1551,19 @@ def _call_openai_compatible(provider: str, api_url: str, api_key: str, model: st
     actions: list = []
     chat_messages = [{"role": "system", "content": _chat_system_text(context)}]
     chat_messages += [{"role": m.role, "content": m.text} for m in messages]
+    dibatasi = False
 
     for _ in range(_MAKS_PUTARAN_TOOL):  # batas jumlah putaran pemanggilan fungsi, cegah loop tak berujung
+        alasan = None if dibatasi else _batas_habis()
+        if alasan:  # simpulkan dari yg sudah ada, tanpa tool lagi
+            chat_messages.append({"role": "user", "content": _PESAN_BATAS.format(alasan=alasan)})
+            dibatasi = True
         try:
             resp = requests.post(
                 api_url,
                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-                json={"model": model, "messages": chat_messages, "tools": CHAT_TOOLS, "tool_choice": "auto"},
+                json={"model": model, "messages": chat_messages, "tools": CHAT_TOOLS,
+                      "tool_choice": "none" if dibatasi else "auto"},
                 timeout=120,
             )
             resp.raise_for_status()
@@ -1537,7 +1575,8 @@ def _call_openai_compatible(provider: str, api_url: str, api_key: str, model: st
         usage = data.get("usage") or {}
         # cache otomatis provider: DeepSeek prompt_cache_hit_tokens, OpenAI/Groq/Grok prompt_tokens_details
         _catat_token(usage.get("prompt_tokens"), usage.get("completion_tokens"),
-                     usage.get("prompt_cache_hit_tokens") or (usage.get("prompt_tokens_details") or {}).get("cached_tokens"))
+                     usage.get("prompt_cache_hit_tokens") or (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
+                     model=model)
         choices = data.get("choices") or []
         if not choices:
             raise RuntimeError(f"{provider}: tidak mengembalikan jawaban")
@@ -1549,6 +1588,8 @@ def _call_openai_compatible(provider: str, api_url: str, api_key: str, model: st
             if not text:
                 raise RuntimeError(f"{provider}: jawaban kosong")
             return text, actions
+        if dibatasi:
+            raise _BatasPertanyaan(f"{provider}: tetap memanggil fungsi setelah batas pertanyaan tercapai")
 
         chat_messages.append(message)
         for tc in tool_calls:
@@ -1583,6 +1624,9 @@ def _call_openai_responses(api_key: str, model: str, messages: List, context: Op
     input_items = [{"role": m.role, "content": m.text} for m in messages]
 
     for _ in range(_MAKS_PUTARAN_TOOL):  # batas jumlah putaran pemanggilan fungsi, cegah loop tak berujung
+        alasan = _batas_habis()
+        if alasan:
+            raise _BatasPertanyaan(f"Batas {alasan} untuk satu pertanyaan tercapai")
         try:
             resp = requests.post(
                 OPENAI_RESPONSES_URL,
@@ -1603,7 +1647,7 @@ def _call_openai_responses(api_key: str, model: str, messages: List, context: Op
         data = resp.json()
         usage = data.get("usage") or {}
         _catat_token(usage.get("input_tokens"), usage.get("output_tokens"),
-                     (usage.get("input_tokens_details") or {}).get("cached_tokens"))
+                     (usage.get("input_tokens_details") or {}).get("cached_tokens"), model=model)
         output = data.get("output") or []
 
         function_calls = [item for item in output if item.get("type") == "function_call"]
@@ -1668,6 +1712,9 @@ def _call_gemini(api_key: str, model: str, messages: List, context: Optional[dic
     contents = [{"role": "model" if m.role == "assistant" else "user", "parts": [{"text": m.text}]} for m in messages]
 
     for _ in range(_MAKS_PUTARAN_TOOL):  # batas jumlah putaran pemanggilan fungsi, cegah loop tak berujung
+        alasan = _batas_habis()
+        if alasan:
+            raise _BatasPertanyaan(f"Batas {alasan} untuk satu pertanyaan tercapai")
         try:
             resp = requests.post(
                 api_url,
@@ -1686,7 +1733,8 @@ def _call_gemini(api_key: str, model: str, messages: List, context: Optional[dic
 
         data = resp.json()
         um = data.get("usageMetadata") or {}
-        _catat_token(um.get("promptTokenCount"), um.get("candidatesTokenCount"), um.get("cachedContentTokenCount"))
+        _catat_token(um.get("promptTokenCount"), um.get("candidatesTokenCount"), um.get("cachedContentTokenCount"),
+                     model=model)
         candidates = data.get("candidates") or []
         if not candidates:
             raise RuntimeError("Gemini: tidak mengembalikan jawaban")
@@ -1754,27 +1802,138 @@ class _ClaudeGagal(RuntimeError):
         self.eskalasi = eskalasi
 
 
+# ---------- Pencarian internet (tool server Anthropic: web_search & web_fetch) ----------
+# Dijalankan di server Anthropic, bukan di aplikasi ini -> tidak ada crawler/scraper sendiri.
+# Hanya provider Claude; peran yg boleh diatur CHAT_WEB_PERAN. Hasil web SELALU diberi
+# daftar sumber & label "belum diverifikasi" (standar AI A5).
+_BLOK_DIKENAL = {"text", "tool_use", "thinking", "redacted_thinking"}
+
+
+def _daftar_env(nama: str, bawaan: str = "") -> list:
+    return [x.strip().lower() for x in (os.getenv(nama, bawaan) or "").split(",") if x.strip()]
+
+
+def _web_aktif() -> bool:
+    if os.getenv("CHAT_WEB", "1").strip().lower() in ("0", "false", "tidak", "off"):
+        return False
+    peran = _PERAN.get()
+    return peran is None or peran in _daftar_env("CHAT_WEB_PERAN", "admin,user")
+
+
+def _tool_web() -> list:
+    batas = {}
+    izin, blokir = _daftar_env("CHAT_WEB_DOMAIN_IZIN"), _daftar_env("CHAT_WEB_DOMAIN_BLOKIR")
+    if izin:
+        batas["allowed_domains"] = izin
+    elif blokir:  # API menolak keduanya sekaligus
+        batas["blocked_domains"] = blokir
+    maks = int(chat_kuota._f("CHAT_WEB_MAKS_PENCARIAN", 5))
+    return [
+        {"type": "web_search_20260318", "name": "web_search", "max_uses": maks, **batas},
+        {"type": "web_fetch_20260318", "name": "web_fetch", "max_uses": maks, "citations": {"enabled": True},
+         "max_content_tokens": 20000, **batas},
+    ]
+
+
+def _atr(obj, kunci, bawaan=None):
+    """Baca field blok respons: objek SDK atau dict (tipe blok yg belum dikenal SDK lama)."""
+    if isinstance(obj, dict):
+        return obj.get(kunci, bawaan)
+    return getattr(obj, kunci, bawaan)
+
+
+def _blok_ke_param(blok):
+    """Blok respons -> dict utk dikirim balik di riwayat. Hanya field yg memang ada di
+    respons (exclude_unset): riwayat asisten harus dikirim balik APA ADANYA."""
+    if isinstance(blok, dict):
+        return blok
+    return blok.model_dump(mode="json", exclude_unset=True)
+
+
+def _konten_asisten(content: list) -> list:
+    # Blok biasa dikirim balik sebagai objek SDK spt dulu; ada blok tool server -> semua jadi dict
+    # supaya SDK versi lama (requirements.txt) tidak salah membaca tipe yg belum dikenalnya.
+    if all(_atr(b, "type") in _BLOK_DIKENAL for b in content):
+        return content
+    return [_blok_ke_param(b) for b in content]
+
+
+def _rekam_web(content: list, sumber: dict) -> None:
+    """Catat pemakaian web dari satu respons: tool & langkah memori (jejak), teks kutipan
+    sbg sumber pemeriksaan tabel (_HASIL_TOOL), dan URL utk daftar sumber jawaban."""
+    jejak, rekam = _JEJAK.get(), _HASIL_TOOL.get()
+    for b in content:
+        tipe = _atr(b, "type")
+        if tipe == "server_tool_use" and _atr(b, "name") in ("web_search", "web_fetch"):
+            masukan = _atr(b, "input") or {}
+            if jejak is not None:
+                jejak["tools"].append(_atr(b, "name"))
+                jejak["langkah"].append(f"- {_atr(b, 'name')}({json.dumps(masukan, ensure_ascii=False)[:200]})")
+        elif tipe == "web_search_tool_result":
+            hasil = _atr(b, "content")
+            for h in hasil if isinstance(hasil, list) else []:
+                if _atr(h, "url"):
+                    sumber["hasil"].setdefault(_atr(h, "url"), _atr(h, "title") or _atr(h, "url"))
+                    if rekam is not None:
+                        rekam.append(str(_atr(h, "title") or ""))
+        elif tipe == "web_fetch_tool_result":
+            hasil = _atr(b, "content")
+            if _atr(hasil, "url"):
+                dok = _atr(hasil, "content")
+                sumber["hasil"].setdefault(_atr(hasil, "url"), _atr(dok, "title") or _atr(hasil, "url"))
+        elif tipe == "text":
+            for c in _atr(b, "citations") or []:
+                if _atr(c, "url"):
+                    sumber["dikutip"].setdefault(_atr(c, "url"), _atr(c, "title") or _atr(c, "url"))
+                if rekam is not None and _atr(c, "cited_text"):
+                    rekam.append(str(_atr(c, "cited_text")))
+
+
+def _teks_sumber_web(sumber: dict) -> str:
+    daftar = sumber["dikutip"] or dict(list(sumber["hasil"].items())[:5])
+    if not daftar:
+        return ""
+    baris = [f"- [{(judul or url).replace('[', '(').replace(']', ')')}]({url})" for url, judul in daftar.items()]
+    return "\n\n**Sumber web** (belum diverifikasi, bukan data resmi aplikasi):\n" + "\n".join(baris)
+
+
 def _call_claude(api_key: str, model: str, messages: List, context: Optional[dict]) -> tuple:
     actions: list = []
     client = anthropic.Anthropic(api_key=api_key, timeout=300.0)
     claude_messages = [{"role": m.role, "content": m.text} for m in messages]
+    web = _web_aktif()
+    sumber = {"dikutip": {}, "hasil": {}}
+    dibatasi = False
 
     for _ in range(_MAKS_PUTARAN_TOOL):  # batas jumlah putaran pemanggilan fungsi, cegah loop tak berujung
+        alasan = None if dibatasi else _batas_habis()
+        if alasan:  # standar AI A10: simpulkan dari yg sudah ada, tanpa tool lagi
+            claude_messages.append({"role": "user", "content": _PESAN_BATAS.format(alasan=alasan)})
+            dibatasi = True
+        system_blocks = [{"type": "text", "text": _chat_system_text(None, has_search=web, dengan_catatan=False),
+                          "cache_control": _CACHE}]
+        if _CATATAN.get():  # catatan topik berbeda per pertanyaan -> di LUAR blok yg di-cache
+            system_blocks.append({"type": "text", "text": _CATATAN.get().strip()})
+        if context:  # konteks rute berubah-ubah -> di LUAR blok yg di-cache
+            system_blocks.append({"type": "text", "text": _teks_konteks(context)})
+        # Tool web DI DEPAN: CLAUDE_TOOLS[-1] membawa breakpoint cache, jadi semua tool ikut ter-cache.
+        tools = (_tool_web() if web else []) + CLAUDE_TOOLS
+        extra = {"tool_choice": {"type": "none"}} if dibatasi else {}
         try:
-            system_blocks = [{"type": "text", "text": _chat_system_text(None, dengan_catatan=False),
-                              "cache_control": _CACHE}]
-            if _CATATAN.get():  # catatan topik berbeda per pertanyaan -> di LUAR blok yg di-cache
-                system_blocks.append({"type": "text", "text": _CATATAN.get().strip()})
-            if context:  # konteks rute berubah-ubah -> di LUAR blok yg di-cache
-                system_blocks.append({"type": "text", "text": _teks_konteks(context)})
             response = client.messages.create(
                 model=model,
                 max_tokens=16000,
                 system=system_blocks,
-                tools=CLAUDE_TOOLS,
+                tools=tools,
                 messages=_dengan_cache_pesan_terakhir(claude_messages),
+                **extra,
             )
         except anthropic.APIStatusError as e:
+            if web and e.status_code == 400 and "web_" in str(e.message):
+                # tipe tool web tak didukung model/akun ini -> lanjut tanpa web, jangan gagalkan chat
+                print(f"  [chat] web tool ditolak {model}, lanjut tanpa web: {str(e.message)[:200]}")
+                web = False
+                continue
             # 404 = model tidak tersedia utk akun ini, 400 = parameter tak didukung model ini
             raise _ClaudeGagal(f"Claude ({model}): {e.message}", eskalasi=e.status_code in (400, 404))
         except anthropic.APIError as e:
@@ -1783,20 +1942,30 @@ def _call_claude(api_key: str, model: str, messages: List, context: Optional[dic
         u = response.usage
         cache_baca = getattr(u, "cache_read_input_tokens", 0) or 0
         cache_tulis = getattr(u, "cache_creation_input_tokens", 0) or 0
-        _catat_token((u.input_tokens or 0) + cache_baca + cache_tulis, u.output_tokens, cache_baca, cache_tulis)
-        tool_use_blocks = [b for b in response.content if b.type == "tool_use"]
+        pencarian = _atr(getattr(u, "server_tool_use", None), "web_search_requests", 0) or 0
+        _catat_token((u.input_tokens or 0) + cache_baca + cache_tulis, u.output_tokens, cache_baca, cache_tulis,
+                     model=model, pencarian_web=pencarian)
+        _rekam_web(response.content, sumber)
+
+        if response.stop_reason == "pause_turn":  # tool server (web) belum selesai -> lanjutkan giliran yg sama
+            claude_messages.append({"role": "assistant", "content": _konten_asisten(response.content)})
+            continue
+        tool_use_blocks = [b for b in response.content if _atr(b, "type") == "tool_use"]
         if not tool_use_blocks:
-            text = "".join(b.text for b in response.content if b.type == "text")
+            text = "".join(_atr(b, "text") or "" for b in response.content if _atr(b, "type") == "text")
             if not text:
                 raise _ClaudeGagal(f"Claude ({model}): jawaban kosong", eskalasi=True)
-            return text, actions
+            return text + _teks_sumber_web(sumber), actions
+        if dibatasi:
+            raise _BatasPertanyaan("Claude: tetap memanggil fungsi setelah batas pertanyaan tercapai")
 
-        claude_messages.append({"role": "assistant", "content": response.content})
+        claude_messages.append({"role": "assistant", "content": _konten_asisten(response.content)})
         tool_results = [
             {
                 "type": "tool_result",
-                "tool_use_id": tb.id,
-                "content": json.dumps(jsonable_encoder(_run_tool_call(tb.name, tb.input or {}, actions)), ensure_ascii=False),
+                "tool_use_id": _atr(tb, "id"),
+                "content": json.dumps(jsonable_encoder(_run_tool_call(_atr(tb, "name"), _atr(tb, "input") or {}, actions)),
+                                      ensure_ascii=False),
             }
             for tb in tool_use_blocks
         ]
@@ -2168,6 +2337,8 @@ def _call_chat(messages: List, context: Optional[dict], pengguna: Optional[str] 
     errors = []
     gagal = []
     mulai = time.time()
+    _MULAI.set(mulai)
+    _BIAYA_SEBELUMNYA.set(0.0)
     # Blok <memori> di riwayat = hasil tool ASLI giliran sebelumnya: ikut jadi sumber
     # _periksa_tabel_karangan supaya angka yg dipakai ulang tidak ditandai karangan.
     memori_lama = [b for m in messages if m.role == "assistant" for b in _POLA_MEMORI.findall(m.text or "")]
@@ -2178,7 +2349,12 @@ def _call_chat(messages: List, context: Optional[dict], pengguna: Optional[str] 
         _TINGKAT.set(tingkat_awal)
         try:
             teks, actions = call(messages, context)
+        except _BatasPertanyaan as e:  # provider lain akan sama-sama melewati batas -> berhenti di sini
+            print(f"  [chat] {name}: {e}")
+            raise HTTPException(429, "Pertanyaan dihentikan karena melewati batas waktu/biaya per pertanyaan. "
+                                     "Coba persempit pertanyaannya (mis. satu provinsi atau satu topik).")
         except Exception as e:
+            _BIAYA_SEBELUMNYA.set(_BIAYA_SEBELUMNYA.get() + jejak["biaya_usd"])  # tetap terbayar walau gagal
             errors.append(f"{name}: {e}")
             gagal.append({"provider": name, "model": model, "alasan": _ringkas_alasan(e)})
             print(f"  [chat] provider {name} ({model}) gagal: {str(e)[:300]}")
@@ -2188,7 +2364,7 @@ def _call_chat(messages: List, context: Optional[dict], pengguna: Optional[str] 
         pertanyaan = next((m.text for m in reversed(messages) if m.role == "user"), "")
         instruksi = _periksa_jawaban(pertanyaan, teks, actions, jejak)
         direvisi = None
-        if instruksi:
+        if instruksi and not _batas_habis():  # batas pertanyaan habis -> kirim jawaban pertama apa adanya
             ulang = list(messages) + [SimpleNamespace(role="assistant", text=teks + _catatan_dataset(actions)),
                                       SimpleNamespace(role="user", text="[Pemeriksaan otomatis aplikasi] " + instruksi)]
             if jejak["tingkat"]:  # Claude: jawaban model kecil tak lolos pemeriksaan -> revisi satu tingkat di atasnya
@@ -2212,6 +2388,9 @@ def _call_chat(messages: List, context: Optional[dict], pengguna: Optional[str] 
             "token_keluar": jejak["token_keluar"] or None,
             "token_cache_baca": jejak["token_cache_baca"] or None,
             "token_cache_tulis": jejak["token_cache_tulis"] or None,
+            # perkiraan, termasuk provider yg gagal sebelumnya -> dasar kuota harian (chat_kuota)
+            "biaya_usd": round(_BIAYA_SEBELUMNYA.get() + jejak["biaya_usd"], 6),
+            "pencarian_web": jejak["pencarian_web"] or None,
             "tools": jejak["tools"],
             "sql": jejak["sql"],
             "direvisi": direvisi,

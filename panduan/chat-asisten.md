@@ -134,6 +134,34 @@
   total input; `token_cache_baca`/`_tulis` (also in `chat_log` and
   `uji_chat` output) give the cache breakdown. Check cache rate and quality
   with `scripts/uji_chat.py` before changing tier defaults.
+  **Multi-user quotas ([chat_kuota.py](../chat_kuota.py), 7 Dec 2026):** every
+  LLM call adds an *estimated* USD cost (public price table `_HARGA`, unknown
+  models → `CHAT_HARGA_DEFAULT_MASUK/_KELUAR`) to `meta.biaya_usd` →
+  `chat_log.biaya_usd` (failed providers included). Before answering,
+  `_periksa_kuota_chat` reads today's spend (WIB day) and last-60-s count from
+  `chat_log` (works across workers) → 429. Env, `0` = unlimited:
+  `CHAT_BUDGET_HARIAN_USD_{ADMIN,USER,UMUM}` (default 0 / 5 / 1),
+  `CHAT_MAKS_PER_MENIT_{ROLE}` (0 / 10 / 5), `CHAT_MAKS_SERENTAK` (2, per process),
+  `CHAT_BATAS_DETIK_PERTANYAAN` (300), `CHAT_MAKS_USD_PERTANYAAN` (2.0). The
+  per-question limits are checked at the start of each tool round: Claude and
+  OpenAI-compatible providers get one last call with `tool_choice: none` and
+  "conclude now, say it is incomplete"; Responses/Gemini raise
+  `_BatasPertanyaan`, which `_call_chat` turns into a 429 **without** trying
+  the next provider. No login (local dev) = no quota; quota DB error = chat
+  still runs. `GET /api/chat/kuota` (own usage), `GET /api/chat/biaya?hari=30`
+  (admin: per day × user × model, cache share).
+  **Web search (Claude only):** Anthropic server tools `web_search_20260318` +
+  `web_fetch_20260318` (run on Anthropic's side, no crawler of ours), placed
+  *before* `CLAUDE_TOOLS` so the tool cache breakpoint still covers them. Env:
+  `CHAT_WEB` (default on), `CHAT_WEB_PERAN` (default `admin,user`; `umum` off),
+  `CHAT_WEB_DOMAIN_IZIN` or `CHAT_WEB_DOMAIN_BLOKIR`, `CHAT_WEB_MAKS_PENCARIAN`
+  (5 per request, ~US$0.01 each). `pause_turn` continues the same turn. Cited
+  URLs (or the top 5 results if nothing was cited) are appended as "Sumber web
+  (belum diverifikasi…)"; `cited_text` goes into `_HASIL_TOOL` so the
+  fabricated-table check accepts web figures. When server-tool blocks are
+  present the assistant turn is sent back as dicts (`model_dump(exclude_unset)`)
+  so the pinned SDK 0.69 doesn't misparse new block types. A 400 mentioning
+  `web_` → retry once without web tools rather than failing the chat.
   **DeepSeek (7 Oct 2026)** is second: OpenAI-compatible
   (`api.deepseek.com/chat/completions`) via `_call_openai_compatible`, default
   `deepseek-v4-pro` (`deepseek-flash` is cheaper). Thinking mode is on by

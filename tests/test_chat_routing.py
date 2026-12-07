@@ -93,6 +93,12 @@ def _usage(inp=10, out=5, baca=0, tulis=0):
                            cache_read_input_tokens=baca, cache_creation_input_tokens=tulis)
 
 
+def _resp(content, usage, stop_reason=None):
+    if stop_reason is None:
+        stop_reason = "tool_use" if any(getattr(b, "type", None) == "tool_use" for b in content) else "end_turn"
+    return SimpleNamespace(content=content, usage=usage, stop_reason=stop_reason)
+
+
 def _teks(t):
     return SimpleNamespace(type="text", text=t)
 
@@ -127,6 +133,9 @@ def klien(monkeypatch):
         monkeypatch.setattr(cp, "_run_tool_call", lambda name, args, actions: {"ok": True})
         cp._CATATAN.set("")
         cp._HASIL_TOOL.set([])
+        cp._PERAN.set(None)
+        cp._MULAI.set(None)
+        cp._BIAYA_SEBELUMNYA.set(0.0)
         jejak = cp._jejak_baru()
         cp._JEJAK.set(jejak)
         return k, jejak
@@ -147,7 +156,7 @@ def _breakpoint(req):
 
 
 def test_token_cache_dicatat_terpisah(klien):
-    k, jejak = klien({"m": [SimpleNamespace(content=[_teks("jawab")], usage=_usage(10, 5, baca=100, tulis=20))]})
+    k, jejak = klien({"m": [_resp(content=[_teks("jawab")], usage=_usage(10, 5, baca=100, tulis=20))]})
     assert cp._call_claude("kunci", "m", _pesan(), None) == ("jawab", [])
     assert jejak["token_masuk"] == 130  # total tetap termasuk cache, sebanding dgn data lama
     assert jejak["token_cache_baca"] == 100
@@ -157,9 +166,9 @@ def test_token_cache_dicatat_terpisah(klien):
 
 def test_putaran_tool_maks_empat_breakpoint_dan_hanya_pesan_terakhir(klien):
     k, _ = klien({"m": [
-        SimpleNamespace(content=[_tool("cari_usulan_inpres", {"nama": "x"}, "a")], usage=_usage()),
-        SimpleNamespace(content=[_tool("cari_usulan_inpres", {"nama": "y"}, "b")], usage=_usage()),
-        SimpleNamespace(content=[_teks("selesai")], usage=_usage()),
+        _resp(content=[_tool("cari_usulan_inpres", {"nama": "x"}, "a")], usage=_usage()),
+        _resp(content=[_tool("cari_usulan_inpres", {"nama": "y"}, "b")], usage=_usage()),
+        _resp(content=[_teks("selesai")], usage=_usage()),
     ]})
     teks, _ = cp._call_claude("kunci", "m", _pesan(), None)
     assert teks == "selesai"
@@ -175,8 +184,8 @@ def test_putaran_tool_maks_empat_breakpoint_dan_hanya_pesan_terakhir(klien):
 
 def test_eskalasi_saat_model_kecil_gagal(klien):
     k, jejak = klien({
-        cp.CLAUDE_MODEL_SEDANG: [SimpleNamespace(content=[], usage=_usage())],  # jawaban kosong
-        cp.CLAUDE_MODEL: [SimpleNamespace(content=[_teks("dari model besar")], usage=_usage())],
+        cp.CLAUDE_MODEL_SEDANG: [_resp(content=[], usage=_usage())],  # jawaban kosong
+        cp.CLAUDE_MODEL: [_resp(content=[_teks("dari model besar")], usage=_usage())],
     })
     cp._TINGKAT.set("sedang")
     teks, _ = cp._call_claude_berjenjang("kunci", _pesan(), None)
@@ -202,8 +211,153 @@ def test_tanpa_eskalasi_bila_kredit_habis(klien):
 
 
 def test_tingkat_berat_langsung_model_besar(klien):
-    k, jejak = klien({cp.CLAUDE_MODEL: [SimpleNamespace(content=[_teks("ok")], usage=_usage())]})
+    k, jejak = klien({cp.CLAUDE_MODEL: [_resp(content=[_teks("ok")], usage=_usage())]})
     cp._TINGKAT.set("berat")
     cp._call_claude_berjenjang("kunci", _pesan(), None)
     assert [r["model"] for r in k.request] == [cp.CLAUDE_MODEL]
     assert jejak["tingkat"] == "berat"
+
+
+# ---------- biaya & kuota (chat_kuota) ----------
+
+import chat_kuota  # noqa: E402
+from fastapi import HTTPException  # noqa: E402
+
+
+def test_biaya_usd_memisahkan_cache():
+    # opus-5-5: 4 / 20 / baca 0,20 per juta; tulis = 1,25 x input
+    b = chat_kuota.biaya_usd("claude-opus-5-5", 1_300_000, 100_000, cache_baca=1_000_000, cache_tulis=200_000)
+    assert b == pytest.approx((100_000 * 4 + 200_000 * 5 + 1_000_000 * 0.2 + 100_000 * 20) / 1e6)
+
+
+def test_biaya_model_tak_dikenal_pakai_default_dan_web(monkeypatch):
+    monkeypatch.setenv("CHAT_HARGA_DEFAULT_MASUK", "1")
+    monkeypatch.setenv("CHAT_HARGA_DEFAULT_KELUAR", "2")
+    assert chat_kuota.biaya_usd("model-x", 1_000_000, 1_000_000, pencarian_web=3) == pytest.approx(3.03)
+
+
+def test_kuota_harian_dan_per_menit(monkeypatch):
+    monkeypatch.setenv("CHAT_BUDGET_HARIAN_USD_USER", "1")
+    monkeypatch.setenv("CHAT_MAKS_PER_MENIT_USER", "3")
+    chat_kuota.periksa({"biaya_hari_ini": 0.5, "per_menit": 2}, "user")  # lolos
+    with pytest.raises(HTTPException) as e:
+        chat_kuota.periksa({"biaya_hari_ini": 1.0, "per_menit": 0}, "user")
+    assert e.value.status_code == 429 and "hari ini" in e.value.detail
+    with pytest.raises(HTTPException):
+        chat_kuota.periksa({"biaya_hari_ini": 0, "per_menit": 3}, "user")
+    chat_kuota.periksa({"biaya_hari_ini": 999, "per_menit": 999}, "admin")  # admin bawaan tanpa batas
+
+
+def test_slot_serentak(monkeypatch):
+    monkeypatch.setenv("CHAT_MAKS_SERENTAK", "1")
+    with chat_kuota.slot_serentak("budi"):
+        with pytest.raises(HTTPException):
+            with chat_kuota.slot_serentak("budi"):
+                pass
+        with chat_kuota.slot_serentak("ani"):  # pengguna lain tidak terpengaruh
+            pass
+    with chat_kuota.slot_serentak("budi"):  # slot dilepas lagi
+        pass
+    assert chat_kuota._SERENTAK == {}
+
+
+def test_biaya_terkumpul_di_jejak(klien):
+    k, jejak = klien({cp.CLAUDE_MODEL_RINGAN: [_resp([_teks("hai")], _usage(1_000_000, 0))]})
+    cp._call_claude("kunci", cp.CLAUDE_MODEL_RINGAN, _pesan(), None)
+    assert jejak["biaya_usd"] == pytest.approx(0.10)
+
+
+# ---------- batas per pertanyaan ----------
+
+def test_batas_biaya_minta_simpulkan_tanpa_tool(klien, monkeypatch):
+    monkeypatch.setenv("CHAT_MAKS_USD_PERTANYAAN", "0.5")
+    k, jejak = klien({"claude-opus-5-5": [
+        _resp([_tool("cari_usulan_inpres", {"nama": "x"})], _usage(200_000, 0)),  # 0,80 USD -> lewat batas
+        _resp([_teks("kesimpulan sementara")], _usage()),
+    ]})
+    teks, _ = cp._call_claude("kunci", "claude-opus-5-5", _pesan(), None)
+    assert teks == "kesimpulan sementara"
+    akhir = k.request[1]
+    assert akhir["tool_choice"] == {"type": "none"}
+    assert "Batas biaya" in json.dumps(akhir["messages"][-1], ensure_ascii=False)
+
+
+def test_batas_waktu_provider_lain_berhenti(klien, monkeypatch):
+    monkeypatch.setenv("CHAT_BATAS_DETIK_PERTANYAAN", "10")
+    klien({})
+    cp._MULAI.set(0.0)  # sudah lama sekali
+    with pytest.raises(cp._BatasPertanyaan):
+        cp._call_gemini("kunci", "gemini-x", _pesan(), None)
+
+
+# ---------- pencarian web (tool server Claude) ----------
+
+def _blok_web():
+    """Blok tool server spt dikembalikan API (dict: tipe yg belum dikenal SDK lama)."""
+    return [
+        {"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "harga aspal 2026"}},
+        {"type": "web_search_tool_result", "tool_use_id": "s1", "content": [
+            {"type": "web_search_result", "url": "https://contoh.go.id/a", "title": "Harga Aspal",
+             "encrypted_content": "xx"},
+            {"type": "web_search_result", "url": "https://contoh.com/b", "title": "Berita B", "encrypted_content": "yy"},
+        ]},
+    ]
+
+
+def test_web_aktif_per_peran(monkeypatch):
+    cp._PERAN.set("umum")
+    assert not cp._web_aktif()
+    cp._PERAN.set("user")
+    assert cp._web_aktif()
+    monkeypatch.setenv("CHAT_WEB", "0")
+    assert not cp._web_aktif()
+    cp._PERAN.set(None)
+
+
+def test_tool_web_domain(monkeypatch):
+    monkeypatch.setenv("CHAT_WEB_DOMAIN_IZIN", "go.id, bps.go.id")
+    monkeypatch.setenv("CHAT_WEB_DOMAIN_BLOKIR", "contoh.com")
+    t = cp._tool_web()
+    assert all(x["allowed_domains"] == ["go.id", "bps.go.id"] and "blocked_domains" not in x for x in t)
+
+
+def test_web_sumber_dikutip_dan_pause_turn(klien):
+    kutip = SimpleNamespace(type="text", text="Harga naik 5%.", citations=[
+        SimpleNamespace(type="web_search_result_location", url="https://contoh.go.id/a", title="Harga Aspal",
+                        cited_text="harga aspal naik 5 persen")])
+    k, jejak = klien({"m": [
+        _resp(_blok_web(), _usage(), stop_reason="pause_turn"),
+        _resp([kutip], SimpleNamespace(input_tokens=10, output_tokens=5, cache_read_input_tokens=0,
+                                       cache_creation_input_tokens=0,
+                                       server_tool_use=SimpleNamespace(web_search_requests=1))),
+    ]})
+    teks, _ = cp._call_claude("kunci", "m", _pesan(), None)
+    assert teks.startswith("Harga naik 5%.")
+    assert "**Sumber web** (belum diverifikasi" in teks
+    assert "[Harga Aspal](https://contoh.go.id/a)" in teks
+    assert "contoh.com/b" not in teks  # hanya yg dikutip bila ada kutipan
+    assert "web_search" in jejak["tools"] and jejak["pencarian_web"] == 1
+    assert "harga aspal naik 5 persen" in cp._HASIL_TOOL.get()  # jadi sumber pemeriksaan tabel
+    # giliran pause_turn dikirim balik utuh sbg dict, tool web di depan tool aplikasi
+    assert k.request[1]["messages"][1]["content"][1]["type"] == "web_search_tool_result"
+    assert k.request[0]["tools"][0]["type"] == "web_search_20260318"
+    assert k.request[0]["tools"][-1].get("cache_control")
+
+
+def test_web_tanpa_kutipan_pakai_hasil_teratas(klien):
+    k, _ = klien({"m": [_resp(_blok_web() + [_teks("Ringkasan.")], _usage())]})
+    teks, _ = cp._call_claude("kunci", "m", _pesan(), None)
+    assert "contoh.go.id/a" in teks and "contoh.com/b" in teks
+
+
+def test_web_ditolak_lanjut_tanpa_web(klien):
+    try:
+        import httpx2 as httpx
+    except ImportError:
+        import httpx
+    resp = httpx.Response(400, request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"))
+    galat = cp.anthropic.BadRequestError("tools.0: web_search_20260318 not supported", response=resp, body=None)
+    k, _ = klien({"m": [galat, _resp([_teks("tanpa web")], _usage())]})
+    teks, _ = cp._call_claude("kunci", "m", _pesan(), None)
+    assert teks == "tanpa web"
+    assert not any(t.get("type", "").startswith("web_") for t in k.request[-1]["tools"])

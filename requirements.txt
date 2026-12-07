@@ -1,16 +1,19 @@
-# Pin persis = staging & CI (Python 3.12). Baris bertanda python_version >= "3.13" hanya
-# utk mesin dev dgn Python lebih baru: versi pin di atas tidak punya wheel 3.13/3.14
-# (shapely/pyproj harus dikompilasi; geopandas 0.14 butuh fiona).
+# Pin persis per versi Python (penanda python_version):
+#   < 3.13  = CI (Python 3.12)
+#   == 3.13 = staging (/opt/analytic-maps, Python 3.13) -- versi geo yg terpasang di sana
+#   >= 3.14 = mesin dev dgn Python lebih baru (pin lama tak punya wheel; geopandas 0.14 butuh fiona)
 fastapi==0.111.0
 uvicorn[standard]==0.30.1
 python-dotenv==1.0.1
-geopandas==0.14.4; python_version < "3.13"
-geopandas>=1.0; python_version >= "3.13"
+geopandas==0.14.4; python_version < "3.14"
+geopandas>=1.0; python_version >= "3.14"
 shapely==2.0.4; python_version < "3.13"
-shapely>=2.1.2; python_version >= "3.13"
+shapely==2.0.7; python_version == "3.13"
+shapely>=2.1.2; python_version >= "3.14"
 pyogrio>=0.10.0
 pyproj==3.6.1; python_version < "3.13"
-pyproj>=3.7.1; python_version >= "3.13"
+pyproj==3.7.2; python_version == "3.13"
+pyproj>=3.7.1; python_version >= "3.14"
 python-multipart==0.0.9
 requests==2.32.3
 openpyxl==3.1.5

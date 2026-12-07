@@ -13,9 +13,13 @@ _META = [
      "label": "Arus Perdagangan — ketebalan = Ton", "feature_count": 66},
     {"provinsi": "ARUS PERDAGANGAN ANTAR PROVINSI", "kabupaten": "Seluruh Indonesia", "layer": "ARUS PERDAGANGAN RUPIAH",
      "label": "Arus Perdagangan — ketebalan = Rupiah", "feature_count": 1122},
-    {"provinsi": "KERETA API", "kabupaten": "Banten", "layer": "Jalur Kereta Api", "label": None, "feature_count": 40},
+    {"provinsi": "KERETA API", "kabupaten": "", "layer": "Rel Jawa", "label": None, "feature_count": 40},
     {"provinsi": "DKI JAKARTA", "kabupaten": "Jakarta Utara", "layer": "JALAN", "label": None, "feature_count": 900},
+    {"provinsi": "JALUR KERETA API", "kabupaten": "", "layer": "JALUR KERETA API",
+     "label": "Jalur Kereta Api (nasional, 2022)", "feature_count": 1460},
 ]
+# ejaan wilayah_provinsi utk pecahan per provinsi bucket nasional flat
+_WILAYAH = ["Banten", "Daerah Khusus Ibukota Jakarta", "Jawa Barat", "Sumatera Utara"]
 
 
 class _Cur:
@@ -27,10 +31,16 @@ class _Cur:
             pola = [p.strip("%").lower() for p in params[0]]
             self.hasil = [r for r in _META if any(
                 k in " ".join(str(r[c] or "") for c in ("provinsi", "kabupaten", "layer", "label")).lower() for k in pola)]
-        else:  # pencarian persis (lower = lower)
-            prov, kab, lay = (p.lower() for p in params)
-            self.hasil = [r for r in _META if r["provinsi"].lower() == prov and r["kabupaten"].lower() == kab
-                          and r["layer"].lower() == lay]
+        elif "SELECT DISTINCT provinsi, layer" in sql:
+            prov, lay = (p.lower() for p in params)
+            self.hasil = list({(r["provinsi"], r["layer"]): {"provinsi": r["provinsi"], "layer": r["layer"]}
+                               for r in _META if r["provinsi"].lower() == prov and r["layer"].lower() == lay}.values())
+        elif "SELECT kabupaten FROM map_layer_meta" in sql:
+            self.hasil = [{"kabupaten": r["kabupaten"]} for r in _META if (r["provinsi"], r["layer"]) == tuple(params)]
+        elif "unnest(wilayah_provinsi)" in sql:
+            self.hasil = [{"p": w} for w in _WILAYAH]
+        else:
+            raise AssertionError(f"query tak terduga: {sql}")
 
     def fetchall(self):
         return self.hasil
@@ -45,10 +55,22 @@ def db_palsu(monkeypatch):
     def palsu():
         yield _Cur()
     monkeypatch.setattr(cp, "db_cursor", palsu)
+    import app
+
+    def sumber(cur, provinsi, kabupaten, layer):  # tiruan app._map_layer_sumber (kunci nyata + virtual)
+        nyata = [r for r in _META if (r["provinsi"], r["kabupaten"], r["layer"]) == (provinsi, kabupaten, layer)]
+        if nyata:
+            return dict(nyata[0]), "", ()
+        flat = [r for r in _META if (r["provinsi"], r["kabupaten"], r["layer"]) == (provinsi, "", layer)]
+        if flat and kabupaten in _WILAYAH:
+            return {**flat[0], "label": f"{flat[0]['label']} — {kabupaten}", "feature_count": 120}, "", ()
+        raise app.HTTPException(404, "Layer tidak ditemukan")
+    monkeypatch.setattr(app, "_map_layer_sumber", sumber)
 
 
 def test_kata_kunci_buang_kata_umum():
     assert cp._kata_kunci_layer("tampilkan pada peta jalurnya perdagangan wilayah Jakarta") == ["perdagangan", "jakarta"]
+    assert cp._kata_kunci_layer("jalur kereta api Banten") == ["jalur", "kereta", "api", "banten"]
     assert cp._kata_kunci_layer("tampilkan layer di peta") == []
 
 
@@ -112,3 +134,31 @@ def test_claude_kredit_habis_tidak_naik_tingkat(monkeypatch):
     with pytest.raises(cp._ClaudeGagal) as e:
         cp._call_claude_berjenjang("k", [SimpleNamespace(role="user", text="halo")], None)
     assert not e.value.eskalasi and dipanggil == [cp.CLAUDE_MODEL_RINGAN]  # tidak mencoba Sonnet/Opus sia-sia
+
+
+def test_cari_jalur_kereta_api():
+    teratas = cp._tool_daftar_layer_peta_overlay(kata_kunci="jalur kereta api Banten")["layer_cocok"][0]
+    assert (teratas["provinsi"], teratas["layer"]) == ("JALUR KERETA API", "JALUR KERETA API")
+
+
+@pytest.mark.parametrize("kab_model,ejaan", [
+    ("DKI Jakarta", "Daerah Khusus Ibukota Jakarta"), ("jakarta", "Daerah Khusus Ibukota Jakarta"),
+    ("BANTEN", "Banten"), ("Jabar", "Jawa Barat"), ("Papua", ""), ("", ""),
+])
+def test_layer_nasional_kunci_virtual_per_provinsi(kab_model, ejaan):
+    actions = []
+    h = cp._tool_tampilkan_layer_peta("jalur kereta api", kab_model, "jalur kereta api", actions=actions)
+    assert h["status"] == "layer dinyalakan di peta"
+    assert actions[0]["argumen"] == {"provinsi": "JALUR KERETA API", "kabupaten": ejaan, "layer": "JALUR KERETA API"}
+
+
+def test_cocokkan_provinsi_ragu_tidak_menebak():
+    assert cp._cocokkan_provinsi("Sumatera", ["Sumatera Utara", "Sumatera Barat"]) is None
+    assert cp._cocokkan_provinsi("Sumut", ["Sumatera Utara", "Sumatera Barat"]) == "Sumatera Utara"
+
+
+def test_wilayah_tak_ada_di_layer_tematik():
+    actions = []
+    h = cp._tool_tampilkan_layer_peta("ARUS PERDAGANGAN ANTAR PROVINSI", "Atlantis", "ARUS PERDAGANGAN RUPIAH",
+                                      actions=actions)
+    assert "tidak ada" in h["error"] and "DKI Jakarta" in h["wilayah_tersedia"] and actions == []

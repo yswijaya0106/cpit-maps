@@ -940,7 +940,7 @@ def _tool_hitung_skor_ijd_usulan(id=None, tahun=2026) -> dict:
 
 # Kata yg tidak membedakan layer (muncul di hampir semua permintaan) -> diabaikan saat mencari.
 _KATA_UMUM_LAYER = {"di", "ke", "dan", "yang", "dari", "pada", "untuk", "layer", "peta", "data", "wilayah", "provinsi",
-                    "kabupaten", "kota", "tampilkan", "tunjukkan", "nyalakan", "lihat", "jalur", "nya", "jalurnya",
+                    "kabupaten", "kota", "tampilkan", "tunjukkan", "nyalakan", "lihat", "nya", "jalurnya",
                     "seluruh", "semua", "indonesia", "the", "kab"}
 
 
@@ -980,24 +980,68 @@ def _cari_layer_kata_kunci(kata_kunci: str) -> dict:
             "catatan": "Pakai provinsi/kabupaten/layer persis ini di tampilkan_layer_peta (kabupaten boleh \"\")."}
 
 
+_SINGKATAN_PROVINSI = (("dki", "daerah khusus ibukota"), ("di", "daerah istimewa"), ("kep", "kepulauan"),
+                       ("sumut", "sumatera utara"), ("sumbar", "sumatera barat"), ("sumsel", "sumatera selatan"),
+                       ("jabar", "jawa barat"), ("jateng", "jawa tengah"), ("jatim", "jawa timur"))
+
+
+def _norm_provinsi(teks: str) -> str:
+    kata = re.findall(r"[a-z]+", (teks or "").lower())
+    peta = dict(_SINGKATAN_PROVINSI)
+    return " ".join(peta.get(k, k) for k in kata)
+
+
+def _cocokkan_provinsi(nama: str, kandidat: list) -> Optional[str]:
+    """Ejaan provinsi yg dipakai data ('Daerah Khusus Ibukota Jakarta') dari nama yg ditulis model
+    ('DKI Jakarta', 'jakarta', 'Sumut'). Satu kandidat yg cocok -> ejaannya; ragu -> None."""
+    n = _norm_provinsi(nama)
+    if not n:
+        return None
+    sama = [k for k in kandidat if _norm_provinsi(k) == n]
+    if sama:
+        return sama[0]
+    kata = n.split()
+    memuat = [k for k in kandidat if all(w in _norm_provinsi(k).split() for w in kata)]
+    return memuat[0] if len(memuat) == 1 else None
+
+
 def _tool_tampilkan_layer_peta(provinsi=None, kabupaten="", layer=None, actions=None) -> dict:
+    """Validasi lewat _map_layer_sumber (sumber kebenaran yg sama dgn panel Overlay Peta), termasuk
+    kunci virtual per provinsi utk bucket nasional flat: (bucket, 'Banten', layer)."""
+    from app import _map_layer_sumber  # lazy: hindari circular import
     if not provinsi or not layer:
         return {"error": "provinsi dan layer diperlukan -- cari dulu dgn daftar_layer_peta_overlay(kata_kunci=...)"}
-    kabupaten = kabupaten or ""
+    kabupaten = (kabupaten or "").strip()
     with db_cursor() as cur:
-        cur.execute(
-            "SELECT provinsi, kabupaten, layer, label, feature_count FROM map_layer_meta "
-            "WHERE lower(provinsi)=lower(%s) AND lower(kabupaten)=lower(%s) AND lower(layer)=lower(%s) LIMIT 1",
-            (provinsi, kabupaten, layer),
-        )
+        # ejaan persis provinsi/layer (model sering beda huruf besar/kecil)
+        cur.execute("SELECT DISTINCT provinsi, layer FROM map_layer_meta WHERE lower(provinsi)=lower(%s) AND lower(layer)=lower(%s)",
+                    (provinsi, layer))
         r = cur.fetchone()
-    if not r:
-        saran = _cari_layer_kata_kunci(f"{layer} {kabupaten} {provinsi}").get("layer_cocok", [])[:5]
-        return {"error": "Layer tidak ditemukan dgn nilai persis itu.", "mungkin_maksud": saran}
+        if not r:
+            saran = _cari_layer_kata_kunci(f"{layer} {kabupaten} {provinsi}").get("layer_cocok", [])[:5]
+            return {"error": "Layer tidak ditemukan dgn nilai persis itu.", "mungkin_maksud": saran}
+        provinsi, layer = r["provinsi"], r["layer"]
+        cur.execute("SELECT kabupaten FROM map_layer_meta WHERE provinsi=%s AND layer=%s", (provinsi, layer))
+        kab_ada = [x["kabupaten"] for x in cur.fetchall()]
+        ejaan = next((k for k in kab_ada if k.lower() == kabupaten.lower()), None)
+        if ejaan is None and kabupaten:
+            ejaan = _cocokkan_provinsi(kabupaten, [k for k in kab_ada if k])
+        if ejaan is None and kabupaten and "" in kab_ada:  # bucket nasional flat -> kunci virtual per provinsi
+            cur.execute("SELECT DISTINCT unnest(wilayah_provinsi) AS p FROM map_layers "
+                        "WHERE provinsi=%s AND kabupaten='' AND layer=%s", (provinsi, layer))
+            ejaan = _cocokkan_provinsi(kabupaten, [x["p"] for x in cur.fetchall() if x["p"]])
+        if ejaan is None:
+            if kabupaten and "" not in kab_ada:
+                return {"error": f"Wilayah '{kabupaten}' tidak ada utk layer ini.", "wilayah_tersedia": kab_ada[:40]}
+            ejaan = ""  # wilayah tak dikenal di layer nasional -> tampilkan nasional
+        try:
+            meta, _, _ = _map_layer_sumber(cur, provinsi, ejaan, layer)
+        except HTTPException:
+            return {"error": "Layer tidak bisa ditampilkan utk wilayah itu.", "wilayah_tersedia": kab_ada[:40]}
     actions.append({"nama": "tampilkan_layer_peta_overlay",
-                    "argumen": {"provinsi": r["provinsi"], "kabupaten": r["kabupaten"], "layer": r["layer"]}})
-    return {"status": "layer dinyalakan di peta", "label": r["label"] or r["layer"],
-            "jumlah_fitur": r["feature_count"]}
+                    "argumen": {"provinsi": provinsi, "kabupaten": ejaan, "layer": layer}})
+    return {"status": "layer dinyalakan di peta", "label": meta.get("label") or layer,
+            "jumlah_fitur": meta.get("feature_count")}
 
 
 def _tool_daftar_layer_peta_overlay(provinsi=None, kabupaten=None, kata_kunci=None) -> dict:

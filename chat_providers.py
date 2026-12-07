@@ -27,6 +27,7 @@ from fastapi.encoders import jsonable_encoder
 from pyproj import Geod
 
 import chat_dataset
+import chat_keluaran
 import chat_kuota
 from db import db_cursor  # aman diimpor top-level -- db.py tidak bergantung pada app.py/modul ini
 
@@ -97,7 +98,7 @@ Klasifikasi jalan OSM adalah perkiraan, bukan data resmi PUPR.
 MODE ANALITIK (untuk permintaan analisis/laporan lintas data):
 1. Pahami dulu datanya: panggil daftar_tabel_database (tanpa argumen = katalog tabel + kelompok layer peta) lalu daftar_tabel_database(tabel=...) untuk kolom tabel yang akan dipakai. Jangan menebak nama tabel/kolom.
 2. Layer peta tersimpan di tabel map_layers(provinsi, kabupaten, layer, attrs JSONB, geom geometry 4326). "provinsi" di tabel ini adalah KELOMPOK layer (mis. 'KERETA API', 'BASARNAS', 'BANDARA', 'PELABUHAN', 'PETA KORIDOR', 'JALAN NASIONAL', 'KAPASITAS LINTAS KA', atau nama provinsi utk layer RBI per kabupaten); atribut fitur ada di attrs (akses attrs->>'NAMA KOLOM'). Analisis spasial dikerjakan LANGSUNG dengan PostGIS di jalankan_query_sql: jarak meter pakai geom::geography (ST_Distance, ST_DWithin), terdekat pakai ORDER BY a.geom <-> b.geom LIMIT n (LATERAL JOIN), cakupan pakai ST_Intersects/ST_Contains. Sertakan ST_AsGeoJSON(geom) AS geojson (atau kolom lat/lon) SEJAK QUERY PERTAMA bila pengguna menyebut peta/lokasi, supaya dataset yang sama bisa langsung ditampilkan di peta.
-3. Setiap jalankan_query_sql menyimpan hasil LENGKAP sebagai dataset (dataset_id) di server; Anda hanya menerima pratinjau. Untuk hasil utama yang disajikan ke pengguna, WAJIB panggil tampilkan_tabel(dataset_id) supaya pengguna bisa melihat & mengunduh (Excel/CSV/GeoJSON). Pakai buat_grafik untuk perbandingan/tren, tampilkan_di_peta untuk hasil berlokasi, dan buat_laporan bila pengguna minta laporan/dokumen Word.
+3. Setiap jalankan_query_sql menyimpan hasil LENGKAP sebagai dataset (dataset_id) di server; Anda hanya menerima pratinjau. Untuk hasil utama yang disajikan ke pengguna, WAJIB panggil tampilkan_tabel(dataset_id) supaya pengguna bisa melihat & mengunduh (Excel/CSV/GeoJSON). Pakai buat_grafik untuk perbandingan/tren, tampilkan_di_peta untuk hasil berlokasi, dan buat_laporan bila pengguna minta laporan/dokumen (format docx/pdf/md, bisa menyertakan grafik). Bila pengguna minta berkas lain: buat_excel (Excel beberapa lembar, mis. satu lembar per tabel) dan buat_gambar_grafik (gambar PNG grafik untuk ditempel ke slide/dokumen). Angka di berkas selalu diambil dari dataset, jadi jalankan query dulu.
 4. Jawaban akhir dalam MARKDOWN: judul singkat (##), ringkasan temuan utama berupa poin, tabel markdown ringkas (maks ~10 baris; tabel lengkap lewat tampilkan_tabel), lalu bagian "Catatan data" berisi keterbatasan/asumsi. Semua angka HARUS berasal dari hasil tool — jangan mengarang.
 5. RUTE JALAN: untuk rute/jarak tempuh/waktu tempuh antar titik (mis. bandara -> pelabuhan), ambil koordinatnya dulu lalu panggil rute_jalan(asal, tujuan) -- rute jalan sungguhan (OSRM/OpenStreetMap utk angka, Google Directions utk gambar di peta, berlabel). Sebut jarak garis lurus DAN jarak jalan bila keduanya ada; "terdekat" menurut garis lurus belum tentu terdekat menurut jalan. Batas kemampuan: TIDAK ada data lalu lintas/kemacetan real-time (waktu tempuh = tanpa macet). Untuk kepadatan/kondisi pakai data yang ADA: jarak garis lurus (PostGIS), VCR/LHR ruas nasional (bps_lhr_ruas_nasional), kondisi IRI (iri_ruas_nasional), utilisasi kapasitas lintas KA (layer 'KAPASITAS LINTAS KA'), wilayah tanggung jawab Kantor SAR (layer 'WILAYAH TANGGUNG JAWAB SAR' di kelompok 'BASARNAS'), koridor terdekat simpul (koridor_simpul_terdekat).
 6. Query berat: batasi dengan filter wilayah bila memungkinkan; hasil disimpan maks 20.000 baris.
@@ -152,6 +153,22 @@ CHAT_SEARCH_UNAVAILABLE_NOTE = (
 # dibatasi ke query baca-saja lewat helper yang sudah ada (parameterized query,
 # tidak ada SQL bebas dari model) supaya tidak ada risiko injeksi atau akses
 # tulis ke database.
+# Spesifikasi satu grafik dari dataset: dipakai buat_gambar_grafik dan field `grafik`
+# di buat_laporan/buat_excel (digambar server, chat_keluaran.gambar_grafik).
+_SKEMA_GRAFIK = {
+    "type": "object",
+    "properties": {
+        "dataset_id": {"type": "string"},
+        "jenis": {"type": "string", "enum": ["bar", "line", "pie", "scatter"]},
+        "kolom_label": {"type": "string"},
+        "kolom_nilai": {"type": "array", "items": {"type": "string"}},
+        "judul": {"type": "string"},
+        "urutan": {"type": "string", "enum": ["desc", "asc", "asli"]},
+        "maks_kategori": {"type": "integer"},
+    },
+    "required": ["dataset_id", "jenis", "kolom_label", "kolom_nilai"],
+}
+
 CHAT_TOOLS = [
     {
         "type": "function",
@@ -464,9 +481,10 @@ CHAT_TOOLS += [
         "function": {
             "name": "buat_laporan",
             "description": (
-                "Menyusun laporan Word (.docx) siap unduh: isi_markdown = isi laporan dlm markdown (judul, "
-                "ringkasan, temuan, tabel markdown, catatan data), dataset_ids = dataset yang dilampirkan "
-                "sebagai tabel lampiran. Panggil bila pengguna minta laporan/dokumen/ekspor Word."
+                "Menyusun laporan siap unduh: isi_markdown = isi laporan dlm markdown (judul, ringkasan, "
+                "temuan, tabel markdown, catatan data), dataset_ids = dataset yang dilampirkan sebagai tabel "
+                "lampiran, format = docx (Word, bawaan) / pdf / md (Markdown), grafik = grafik dari dataset yang "
+                "disisipkan sebagai gambar (docx & pdf). Panggil bila pengguna minta laporan/dokumen/PDF/Word."
             ),
             "parameters": {
                 "type": "object",
@@ -474,8 +492,48 @@ CHAT_TOOLS += [
                     "judul": {"type": "string"},
                     "isi_markdown": {"type": "string"},
                     "dataset_ids": {"type": "array", "items": {"type": "string"}},
+                    "format": {"type": "string", "enum": ["docx", "pdf", "md"]},
+                    "grafik": {"type": "array", "items": _SKEMA_GRAFIK, "description": "Maks 6 grafik"},
                 },
                 "required": ["judul", "isi_markdown"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "buat_gambar_grafik",
+            "description": (
+                "Membuat GAMBAR PNG grafik dari dataset (siap unduh / tempel ke slide). Parameter sama dgn "
+                "buat_grafik. Pakai bila pengguna minta gambar/PNG/image grafik; utk grafik interaktif di chat "
+                "cukup buat_grafik."
+            ),
+            "parameters": _SKEMA_GRAFIK,
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "buat_excel",
+            "description": (
+                "Membuat berkas Excel berisi BEBERAPA lembar (satu dataset per lembar) + lembar Metode berisi "
+                "SQL tiap lembar, opsional lembar Grafik (gambar). Pakai bila pengguna minta Excel gabungan / "
+                "beberapa tabel dalam satu berkas. Satu tabel saja tidak perlu: kartu tabel sudah punya tombol "
+                "unduh Excel."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "judul": {"type": "string"},
+                    "lembar": {"type": "array", "description": "Maks 10 lembar", "items": {
+                        "type": "object",
+                        "properties": {"dataset_id": {"type": "string"},
+                                       "nama": {"type": "string", "description": "Nama lembar (maks 28 karakter)"}},
+                        "required": ["dataset_id"]}},
+                    "grafik": {"type": "array", "items": _SKEMA_GRAFIK, "description": "Maks 6 grafik"},
+                    "catatan": {"type": "string"},
+                },
+                "required": ["judul", "lembar"],
             },
         },
     },
@@ -493,6 +551,7 @@ CLIENT_ACTION_TOOLS = {"tampilkan_usulan_di_peta"}
 _TOOLS_NEED_ACTIONS_PARAM = {
     "tampilkan_layer_batas_administratif_usulan", "jalankan_query_sql",
     "tampilkan_tabel", "buat_grafik", "tampilkan_di_peta", "buat_laporan", "analisis_kabupaten", "rute_jalan",
+    "buat_gambar_grafik", "buat_excel",
 }
 
 # Pengguna yg sedang chat (dicatat di dataset/laporan). ContextVar, bukan
@@ -631,7 +690,8 @@ def _jejak_baru() -> dict:
 # dikirim ke frontend (meta.memori), disimpan pada pesan, lalu ikut dikirim
 # balik di riwayat sebagai blok <memori> (lihat chatHistoryPayload di chat.js).
 _TOOLS_TANPA_MEMORI = {"daftar_tabel_database", "baca_catatan_pengetahuan", "tampilkan_tabel", "buat_grafik",
-                       "tampilkan_di_peta", "buat_laporan", "daftar_layer_peta_overlay"}
+                       "tampilkan_di_peta", "buat_laporan", "daftar_layer_peta_overlay", "buat_gambar_grafik",
+                       "buat_excel"}
 _MAKS_MEMORI = 4000
 _POLA_MEMORI = re.compile(r"<memori>(.*?)</memori>", re.DOTALL)
 
@@ -1137,20 +1197,18 @@ def _tool_buat_grafik(dataset_id=None, jenis="bar", kolom_label=None, kolom_nila
     if err:
         return err
     kolom_nilai = [kolom_nilai] if isinstance(kolom_nilai, str) else list(kolom_nilai or [])
-    hilang = [k for k in [kolom_label, *kolom_nilai] if k not in ds["columns"]]
-    if hilang or not kolom_nilai:
-        return {"error": f"Kolom tidak ada di dataset: {hilang or 'kolom_nilai kosong'}. Kolom tersedia: {ds['columns']}"}
-    idx = [ds["columns"].index(k) for k in kolom_nilai]
-    for i, k in zip(idx, kolom_nilai):
-        if not any(isinstance(r[i], (int, float)) for r in ds["rows"][:50]):
-            return {"error": f"Kolom '{k}' bukan angka -- cast di SQL (mis. ::numeric) atau pilih kolom lain"}
+    galat = chat_keluaran.validasi_grafik(ds, kolom_label, kolom_nilai)
+    if galat:
+        return {"error": galat}
     actions.append({"nama": "buat_grafik", "argumen": {
         "dataset_id": ds["id"], "jenis": jenis if jenis in ("bar", "line", "pie", "scatter") else "bar",
         "kolom_label": kolom_label, "kolom_nilai": kolom_nilai, "judul": judul or ds["judul"],
         "urutan": urutan if urutan in ("desc", "asc") else "asli",
         "maks_kategori": max(1, min(int(maks_kategori), 500)) if maks_kategori else None}})
     n = min(len(ds["rows"]), int(maks_kategori)) if maks_kategori else len(ds["rows"])
-    return {"status": "grafik ditampilkan di chat", "jumlah_titik": n}
+    hasil = {"status": "grafik ditampilkan di chat", "jumlah_titik": n}
+    peringatan = chat_keluaran.peringatan_skala(ds, jenis, kolom_nilai)
+    return {**hasil, "peringatan": peringatan} if peringatan else hasil
 
 
 def _tool_tampilkan_di_peta(dataset_id=None, judul=None, kolom_geometri=None, kolom_lat=None, kolom_lon=None,
@@ -1175,14 +1233,102 @@ def _tool_tampilkan_di_peta(dataset_id=None, judul=None, kolom_geometri=None, ko
     return {"status": "ditampilkan di peta", "jumlah_fitur": len(fc["features"])}
 
 
-def _tool_buat_laporan(judul=None, isi_markdown=None, dataset_ids=None, actions=None) -> dict:
+_MAKS_GRAFIK_BERKAS = 6
+_MAKS_LEMBAR = 10
+
+
+def _gambar_dari_spesifikasi(spesifikasi) -> tuple:
+    """[spesifikasi grafik] -> ([(judul, png)], galat|None). Satu yg salah -> galat utk model,
+    berkas tidak dibuat (lebih baik model memperbaiki daripada grafik diam-diam hilang)."""
+    daftar = [spesifikasi] if isinstance(spesifikasi, dict) else list(spesifikasi or [])
+    if len(daftar) > _MAKS_GRAFIK_BERKAS:
+        return [], f"Maksimal {_MAKS_GRAFIK_BERKAS} grafik per berkas"
+    hasil = []
+    for n, g in enumerate(daftar, start=1):
+        if not isinstance(g, dict):
+            return [], f"grafik ke-{n} harus objek {{dataset_id, jenis, kolom_label, kolom_nilai}}"
+        ds, err = _dataset_atau_error(g.get("dataset_id"))
+        if err:
+            return [], f"grafik ke-{n}: {err['error']}"
+        galat = chat_keluaran.validasi_grafik(ds, g.get("kolom_label"), g.get("kolom_nilai"))
+        if galat:
+            return [], f"grafik ke-{n}: {galat}"
+        judul = g.get("judul") or ds["judul"]
+        hasil.append((judul, chat_keluaran.gambar_grafik(
+            ds, g.get("jenis") or "bar", g["kolom_label"], g["kolom_nilai"], judul, g.get("urutan") or "asli",
+            g.get("maks_kategori"))))
+    return hasil, None
+
+
+def _tool_buat_laporan(judul=None, isi_markdown=None, dataset_ids=None, format="docx", grafik=None,
+                       actions=None) -> dict:
     ids = [dataset_ids] if isinstance(dataset_ids, str) else list(dataset_ids or [])
+    fmt = format if format in ("docx", "pdf", "md") else "docx"
+    judul = judul or "Laporan Analisis"
     try:
-        hasil = chat_dataset.buat_laporan_docx(judul or "Laporan Analisis", isi_markdown or "", ids, _PENGGUNA.get())
+        gambar, galat = _gambar_dari_spesifikasi(grafik)
+        if galat:
+            return {"error": galat}
+        if fmt == "docx":
+            hasil = chat_dataset.buat_laporan_docx(judul, isi_markdown or "", ids, _PENGGUNA.get(), gambar)
+        else:
+            if fmt == "pdf":
+                konten = chat_keluaran.buat_laporan_pdf(judul, isi_markdown or "", ids, _PENGGUNA.get(), gambar)
+            else:
+                konten = chat_keluaran.buat_laporan_md(judul, isi_markdown or "", ids, _PENGGUNA.get(),
+                                                       [j for j, _ in gambar])
+            hasil = {**chat_dataset.simpan_file(konten, fmt, judul),
+                     "lampiran": sum(1 for x in ids if chat_dataset.muat(x))}
     except Exception as e:
         return {"error": f"Gagal menyusun laporan: {e}"}
+    hasil["grafik"] = len(gambar)
     actions.append({"nama": "unduh_laporan", "argumen": {**hasil, "judul": judul}})
-    return {"status": "laporan Word siap diunduh dari chat", **hasil}
+    return {"status": f"laporan {fmt.upper()} siap diunduh dari chat", **hasil}
+
+
+def _tool_buat_gambar_grafik(dataset_id=None, jenis="bar", kolom_label=None, kolom_nilai=None, judul=None,
+                             urutan="asli", maks_kategori=None, actions=None) -> dict:
+    spesifikasi = {"dataset_id": dataset_id, "jenis": jenis, "kolom_label": kolom_label,
+                   "kolom_nilai": kolom_nilai, "judul": judul, "urutan": urutan, "maks_kategori": maks_kategori}
+    try:
+        gambar, galat = _gambar_dari_spesifikasi(spesifikasi)
+    except Exception as e:
+        return {"error": f"Gagal menggambar grafik: {e}"}
+    if galat:
+        return {"error": galat}
+    jg, png = gambar[0]
+    hasil = chat_dataset.simpan_file(png, "png", jg)
+    actions.append({"nama": "unduh_berkas", "argumen": {**hasil, "judul": jg}})
+    keluar = {"status": "gambar grafik PNG siap diunduh dari chat", **hasil}
+    ds = chat_dataset.muat(dataset_id)
+    peringatan = chat_keluaran.peringatan_skala(ds, jenis, kolom_nilai) if ds else None
+    return {**keluar, "peringatan": peringatan} if peringatan else keluar
+
+
+def _tool_buat_excel(judul=None, lembar=None, grafik=None, catatan=None, actions=None) -> dict:
+    daftar = [lembar] if isinstance(lembar, dict) else list(lembar or [])
+    if not daftar:
+        return {"error": "lembar kosong -- isi [{dataset_id, nama}] (satu dataset per lembar)"}
+    if len(daftar) > _MAKS_LEMBAR:
+        return {"error": f"Maksimal {_MAKS_LEMBAR} lembar per berkas"}
+    isi = []
+    for n, item in enumerate(daftar, start=1):
+        item = {"dataset_id": item} if isinstance(item, str) else (item or {})
+        ds, err = _dataset_atau_error(item.get("dataset_id"))
+        if err:
+            return {"error": f"lembar ke-{n}: {err['error']}"}
+        isi.append((ds, item.get("nama")))
+    judul = judul or "Hasil analisis"
+    try:
+        gambar, galat = _gambar_dari_spesifikasi(grafik)
+        if galat:
+            return {"error": galat}
+        hasil = chat_dataset.simpan_file(chat_keluaran.buat_excel(judul, isi, gambar, catatan), "xlsx", judul)
+    except Exception as e:
+        return {"error": f"Gagal menyusun Excel: {e}"}
+    hasil.update({"lembar": len(isi), "grafik": len(gambar)})
+    actions.append({"nama": "unduh_berkas", "argumen": {**hasil, "judul": judul}})
+    return {"status": "berkas Excel siap diunduh dari chat", **hasil}
 
 
 # Rute jalan sungguhan (bukan garis lurus). Angka utk model dari OSRM (server demo
@@ -1465,6 +1611,8 @@ CHAT_TOOL_DISPATCH = {
     "buat_grafik": _tool_buat_grafik,
     "tampilkan_di_peta": _tool_tampilkan_di_peta,
     "buat_laporan": _tool_buat_laporan,
+    "buat_gambar_grafik": _tool_buat_gambar_grafik,
+    "buat_excel": _tool_buat_excel,
     "analisis_kabupaten": _tool_analisis_kabupaten,
     "baca_catatan_pengetahuan": _tool_baca_catatan_pengetahuan,
     "rute_jalan": _tool_rute_jalan,
@@ -2123,7 +2271,9 @@ def _periksa_jawaban(pertanyaan: str, teks: str, actions: list, jejak: dict) -> 
     if re.search(r"\bberapa\b|\bjumlah\b|\bpersen", p) and tools and not angka_teks:
         return ("Pertanyaannya meminta angka, tapi teks jawabanmu tidak menyebut angka hasilnya (tabel/kartu saja tidak "
                 "cukup). Tulis angka jawabannya secara eksplisit di kalimat pertama.")
-    if re.search(r"\bgrafik|\bchart\b|\bdiagram", p) and "buat_grafik" not in aksi:
+    berkas = [a.get("argumen") or {} for a in actions if a.get("nama") in ("unduh_laporan", "unduh_berkas")]
+    ada_gambar = any(b.get("format") == "png" or b.get("grafik") for b in berkas)
+    if re.search(r"\bgrafik|\bchart\b|\bdiagram", p) and "buat_grafik" not in aksi and not ada_gambar:
         return ("Pengguna meminta grafik, tapi buat_grafik belum dipanggil. Pakai dataset_id dari query yang sudah "
                 "ada (atau jalankan query dulu), lalu panggil buat_grafik.")
     if re.search(r"\b(di|ke) peta\b|tampilkan .{0,60}peta", p) and not (aksi & _AKSI_PETA):
@@ -2134,6 +2284,9 @@ def _periksa_jawaban(pertanyaan: str, teks: str, actions: list, jejak: dict) -> 
         return ("Pengguna meminta rute jalan / jarak tempuh. Aplikasi PUNYA mesin rute: ambil koordinat asal & tujuan "
                 "(jalankan_query_sql, ST_Y(geom) lat, ST_X(geom) lon), lalu panggil rute_jalan(asal, tujuan). Jangan "
                 "bilang tidak bisa.")
+    if re.search(r"\b(buat\w*|jadikan|ekspor|export|unduh\w*|download|simpan|versi|bentuk|format)\b.{0,40}\bpdf\b"
+                 r"|\b(laporan|dokumen)\s+pdf\b", p) and not any(b.get("format") == "pdf" for b in berkas):
+        return "Pengguna meminta PDF, tapi belum ada berkas PDF. Panggil buat_laporan dengan format=\"pdf\"."
     if re.search(r"\blaporan\b|\bword\b|\bdocx\b", p) and "unduh_laporan" not in aksi:
         return "Pengguna meminta laporan Word, tapi buat_laporan belum dipanggil. Susun isinya lalu panggil buat_laporan."
     if "Peringatan sistem" in teks:

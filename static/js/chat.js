@@ -304,10 +304,23 @@ function chatCardHtml(action, msgIdx, actIdx) {
         <button type="button" class="chat-dl" data-act="toggle"><i class="bi bi-eye-slash"></i> <span>Sembunyikan</span></button></div>
     </div>`;
   }
-  if (action.nama === "unduh_laporan") {
-    return `<div class="chat-card chat-card-inline">
-      <i class="bi bi-file-earmark-word"></i> <span><strong>${escapeHtml(a.nama_berkas || "Laporan.docx")}</strong>${a.lampiran ? ` · ${a.lampiran} lampiran tabel` : ""}</span>
-      <a class="chat-dl chat-dl-primary" href="/api/chat/file/${encodeURIComponent(a.file_id)}"><i class="bi bi-download"></i> Unduh Word</a>
+  if (action.nama === "unduh_laporan" || action.nama === "unduh_berkas") {
+    // Berkas buatan asisten (chat_keluaran.py): laporan docx/pdf/md, gambar grafik png, Excel multi-lembar.
+    const fmt = a.format || "docx";
+    const jenis = { docx: ["bi-file-earmark-word", "Word"], pdf: ["bi-file-earmark-pdf", "PDF"],
+      md: ["bi-markdown", "Markdown"], png: ["bi-file-earmark-image", "PNG"],
+      xlsx: ["bi-file-earmark-excel", "Excel"] }[fmt] || ["bi-file-earmark", fmt.toUpperCase()];
+    const url = `/api/chat/file/${encodeURIComponent(a.file_id)}`;
+    const ket = [a.lembar ? `${a.lembar} lembar` : "", a.lampiran ? `${a.lampiran} lampiran tabel` : "",
+      a.grafik ? `${a.grafik} grafik` : ""].filter(Boolean).join(" · ");
+    const pratinjau = fmt === "png"
+      ? `<div class="chat-card-body"><img src="${url}?inline=1" alt="${escapeHtml(a.judul || "Grafik")}" style="max-width:100%;height:auto;display:block" loading="lazy"></div>`
+      : "";
+    const buka = fmt === "pdf" ? `<a class="chat-dl" href="${url}?inline=1" target="_blank" rel="noopener"><i class="bi bi-eye"></i> Buka</a>` : "";
+    return `<div class="chat-card${pratinjau ? "" : " chat-card-inline"}">
+      ${pratinjau ? `<div class="chat-card-head"><i class="bi ${jenis[0]}"></i> <span>${escapeHtml(a.judul || a.nama_berkas || "Grafik")}</span></div>${pratinjau}<div class="chat-card-foot">` : `<i class="bi ${jenis[0]}"></i> <span><strong>${escapeHtml(a.nama_berkas || "berkas")}</strong>${ket ? ` · ${ket}` : ""}</span>`}
+      ${buka}<a class="chat-dl chat-dl-primary" href="${url}"><i class="bi bi-download"></i> Unduh ${jenis[1]}</a>
+      ${pratinjau ? "</div>" : ""}
     </div>`;
   }
   return "";
@@ -774,7 +787,7 @@ async function sendChatMessage(text) {
 /* Aksi yang dieksekusi di FRONTEND atas perintah model, lewat data.actions
    dari /api/chat. Key di sini HARUS sinkron dengan nama aksi yang dikirim
    backend (CLIENT_ACTION_TOOLS / tool hibrida di chat_providers.py). Aksi yg
-   hanya berupa kartu (tampilkan_tabel, buat_grafik, unduh_laporan,
+   hanya berupa kartu (tampilkan_tabel, buat_grafik, unduh_laporan, unduh_berkas,
    dataset_tersedia) dirender renderChatMessages, tanpa efek samping di sini. */
 const CHAT_CLIENT_ACTIONS = {
   tampilkan_usulan_di_peta: (args) => {
@@ -817,7 +830,7 @@ function runChatAction(action) {
 
 const CHAT_GREETING = "Halo! Saya bisa menganalisis **seluruh data** aplikasi ini — usulan IJD, BPS, pelabuhan, bandara, " +
   "kereta api, Basarnas, koridor, dan layer peta — lalu menyajikannya sebagai **tabel, grafik, peta**, dan " +
-  "**unduhan Excel/Word**. Anda juga bisa **melampirkan berkas** (📎: SHP, Excel/CSV, PDF) untuk saya baca dan " +
+  "**unduhan Excel/Word/PDF/Markdown & gambar grafik**. Anda juga bisa **melampirkan berkas** (📎: SHP, Excel/CSV, PDF) untuk saya baca dan " +
   "kaitkan dengan data aplikasi. Tanya bebas, atau coba contoh di bawah:";
 /* Contoh prompt DINAMIS: dulu 4 kalimat tetap. Sekarang (1) contoh kontekstual
    dari apa yg sedang dibuka user -- usulan yg dilihat, layer overlay aktif, rute

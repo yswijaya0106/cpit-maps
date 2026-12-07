@@ -162,6 +162,27 @@
   present the assistant turn is sent back as dicts (`model_dump(exclude_unset)`)
   so the pinned SDK 0.69 doesn't misparse new block types. A 400 mentioning
   `web_` → retry once without web tools rather than failing the chat.
+  **File outputs ([chat_keluaran.py](../chat_keluaran.py), 7 Dec 2026):** every
+  file is built server-side from datasets (never from numbers the model typed),
+  so figures trace back to their SQL. `buat_laporan` gained `format`
+  (`docx` default / `pdf` via reportlab / `md`) and `grafik` (≤6 chart specs,
+  same shape as `buat_grafik`, embedded as PNG in docx/pdf; md lists them by
+  name). New tools: `buat_gambar_grafik` (PNG 1600×900, matplotlib Agg) and
+  `buat_excel` (≤10 sheets, one dataset each, + `Metode` sheet with every SQL,
+  optional `Grafik` sheet). A bad chart spec returns an error and no file is
+  made. Files: `chat_dataset.simpan_file`/`muat_file` (`.cache/chat_file/`,
+  7 days, meta json carries `ext`; old docx files without `ext` still load);
+  `GET /api/chat/file/{id}[?inline=1]` serves by MIME (inline only for png/pdf).
+  Actions: `unduh_laporan` (any report format) and `unduh_berkas` (png/xlsx),
+  both card-only in chat.js (PNG shows a preview). Chart palette = dataviz
+  reference categorical order (validated light-mode, adjacent CVD ΔE ≥ 11.8);
+  four hues are < 3:1 on white, so bars/slices carry value labels and reports
+  carry the data table. `peringatan_skala` warns the model when series differ
+  ≥ 20× in scale (no dual axes). Table numbers keep up to 2 decimals
+  (`fmt_angka`); only chart labels round (`ringkas=True`). `_periksa_jawaban`:
+  a PNG or a report with charts satisfies "grafik"; "buat/unduh … pdf" needs a
+  pdf file (reading an attached PDF does not trigger it). Needs `matplotlib`
+  (requirements.txt) on staging.
   **DeepSeek (7 Oct 2026)** is second: OpenAI-compatible
   (`api.deepseek.com/chat/completions`) via `_call_openai_compatible`, default
   `deepseek-v4-pro` (`deepseek-flash` is cheaper). Thinking mode is on by

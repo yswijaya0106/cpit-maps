@@ -10870,13 +10870,16 @@ def chat_dataset_export(dataset_id: str, format: str = "xlsx"):
 
 
 @app.get("/api/chat/file/{file_id}")
-def chat_file(file_id: str):
+def chat_file(file_id: str, inline: bool = False):
+    """Berkas buatan asisten (laporan docx/pdf/md, gambar grafik png, Excel). inline=1 utk
+    pratinjau gambar/PDF di browser; selain itu diunduh."""
     hasil = chat_dataset.muat_file(file_id)
     if not hasil:
-        raise HTTPException(404, "Berkas laporan tidak ditemukan atau sudah kedaluwarsa (disimpan 7 hari)")
-    konten, nama = hasil
-    return Response(konten, media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                    headers={"Content-Disposition": f'attachment; filename="{nama}"'})
+        raise HTTPException(404, "Berkas tidak ditemukan atau sudah kedaluwarsa (disimpan 7 hari)")
+    konten, nama, mime = hasil
+    cara = "inline" if inline and mime.split(";")[0] in ("image/png", "application/pdf") else "attachment"
+    return Response(konten, media_type=mime, headers={"Content-Disposition": f'{cara}; filename="{nama}"',
+                                                      "X-Content-Type-Options": "nosniff"})
 
 
 # --- Skor "Urgensitas Penanganan Pelabuhan" (Laut) -- DRAF Fase 1, dari

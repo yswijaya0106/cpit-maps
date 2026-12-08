@@ -44,6 +44,83 @@ function directionsRequest(origin, destination, waypoints, travelMode, provideAl
   });
 }
 
+/* Status Google Directions -> kalimat untuk pengguna (dulu yang tampil kode mentah "ZERO_RESULTS"). */
+const DIRECTIONS_STATUS_TEKS = {
+  ZERO_RESULTS: "tidak ada rute darat di data Google (titik mungkin jauh dari jalan umum, mis. di tengah kebun/hutan, atau dipisah laut)",
+  NOT_FOUND: "lokasi tidak dikenali Google",
+  MAX_WAYPOINTS_EXCEEDED: "titik singgah terlalu banyak",
+  MAX_ROUTE_LENGTH_EXCEEDED: "rute terlalu panjang",
+  OVER_QUERY_LIMIT: "batas permintaan Google tercapai, coba lagi sebentar lagi",
+  REQUEST_DENIED: "permintaan ditolak Google (cek kunci API)",
+  UNKNOWN_ERROR: "galat sementara di server Google, coba lagi",
+};
+
+function labelTitik(points, i) {
+  if (i === 0) return "A";
+  if (i === points.length - 1) return "B";
+  return `Titik ${i}`;
+}
+
+/* Cadangan OpenStreetMap (OSRM, server demo publik -- sama dgn rute_jalan di chat) untuk segmen yang
+   tidak ditemukan Google: data OSM sering memuat jalan perkebunan/desa yang tidak ada di Google.
+   Hanya profil mobil (server demo publik tidak menyediakan jalan kaki/sepeda). Hasilnya dibentuk
+   seperti respons Google supaya buildRouteMeta, analisis, dan ekspor tetap jalan. */
+const OSRM_RUTE_URL = "https://router.project-osrm.org/route/v1/driving";
+
+async function osrmRuteSepertiGoogle(a, b) {
+  const url = `${OSRM_RUTE_URL}/${a.lng},${a.lat};${b.lng},${b.lat}?overview=full&geometries=geojson&steps=true`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`OSRM HTTP ${res.status}`);
+  const data = await res.json();
+  const r = data.code === "Ok" && data.routes && data.routes[0];
+  if (!r) throw new Error(`OSRM ${data.code || "tanpa rute"}`);
+  const ll = ([lng, lat]) => new google.maps.LatLng(lat, lng);
+  const steps = (r.legs[0].steps || []).filter((s) => s.geometry && s.geometry.coordinates.length).map((s) => {
+    const c = s.geometry.coordinates;
+    return {
+      instructions: s.name ? s.name : "Jalan tanpa nama (OSM)",
+      distance: { value: s.distance },
+      duration: { value: s.duration },
+      start_location: ll(c[0]),
+      end_location: ll(c[c.length - 1]),
+    };
+  });
+  return {
+    legs: [{ distance: { value: r.distance }, duration: { value: r.duration }, steps }],
+    overview_path: r.geometry.coordinates.map(ll),
+    summary: "OpenStreetMap (perkiraan)",
+    sumberOsm: true,
+  };
+}
+
+function bisaCadanganOsrm(travelMode) {
+  return travelMode === google.maps.TravelMode.DRIVING;
+}
+
+/* Satu segmen: Google dulu; bila ZERO_RESULTS dan mode mobil/motor, coba OSRM. Galat lain atau OSRM
+   gagal -> Error dgn nama segmen, supaya pengguna tahu titik mana yang harus digeser. */
+async function ruteSegmen(points, i, travelMode, provideAlternatives, avoidTolls, catatanOsm) {
+  const a = points[i];
+  const b = points[i + 1];
+  const nama = `${labelTitik(points, i)} → ${labelTitik(points, i + 1)}`;
+  try {
+    return await directionsRequest(a, b, [], travelMode, provideAlternatives, avoidTolls);
+  } catch (status) {
+    const alasan = DIRECTIONS_STATUS_TEKS[status] || status;
+    if (status === "ZERO_RESULTS" && bisaCadanganOsrm(travelMode)) {
+      try {
+        const osm = await osrmRuteSepertiGoogle(a, b);
+        if (!catatanOsm.includes(nama)) catatanOsm.push(nama);
+        return { routes: [osm] };
+      } catch (e) {
+        console.warn("cadangan OSRM gagal", nama, e);
+        throw new Error(`segmen ${nama}: ${alasan}; cadangan OpenStreetMap juga tidak menemukan rute. Geser titik ke dekat jalan.`);
+      }
+    }
+    throw new Error(`segmen ${nama}: ${alasan}`);
+  }
+}
+
 function stripHtml(html) {
   const tmp = document.createElement("div");
   tmp.innerHTML = html;
@@ -115,10 +192,10 @@ function legDurationSec(route) {
   return route.legs[0] && route.legs[0].duration ? route.legs[0].duration.value : 0;
 }
 
-async function computeWaypointRouteCombos(points, travelMode, avoidTolls, wantAlternatives) {
+async function computeWaypointRouteCombos(points, travelMode, avoidTolls, wantAlternatives, catatanOsm = []) {
   const legOptions = [];
   for (let i = 0; i < points.length - 1; i++) {
-    const res = await directionsRequest(points[i], points[i + 1], [], travelMode, wantAlternatives, avoidTolls);
+    const res = await ruteSegmen(points, i, travelMode, wantAlternatives, avoidTolls, catatanOsm);
     const sorted = [...res.routes].sort((a, b) => legDurationSec(a) - legDurationSec(b));
     legOptions.push(sorted);
   }
@@ -146,7 +223,7 @@ async function computeWaypointRouteCombos(points, travelMode, avoidTolls, wantAl
     const legs = chosen.map((r) => r.legs[0]);
     const coordinates = chosen.flatMap((r) => r.overview_path.map((p) => [p.lat(), p.lng()]));
     const summary = [...new Set(chosen.map((r) => r.summary).filter(Boolean))].join(" + ");
-    return { legs, coordinates, summary };
+    return { legs, coordinates, summary, sumberOsm: chosen.some((r) => r.sumberOsm) };
   });
 }
 
@@ -178,35 +255,46 @@ async function findRoutes() {
   const provideAlternatives = document.getElementById("toggleAlternatives").checked;
   const compareTolls = document.getElementById("toggleCompareTolls").checked;
 
+  // Rute yg (sebagian) memakai cadangan OSM diberi penanda di nama & meta (sumber_osm) -- angka perkiraan.
+  const tandaiOsm = (meta, sumberOsm) => {
+    if (sumberOsm) {
+      meta.sumber_osm = true;
+      meta.route_name += " · sebagian OSM (perkiraan)";
+    }
+    return meta;
+  };
+  const catatanOsm = [];
+
   try {
     const results = [];
 
     if (state.waypoints.length === 0) {
-      const primary = await directionsRequest(state.origin, state.destination, [], travelMode, provideAlternatives, false);
+      const ujung = [state.origin, state.destination];
+      const primary = await ruteSegmen(ujung, 0, travelMode, provideAlternatives, false, catatanOsm);
       primary.routes.forEach((r, i) => {
         const coords = r.overview_path.map((p) => [p.lat(), p.lng()]);
-        results.push(buildRouteMeta(r.legs, coords, r.summary, state.mode, i, compareTolls ? "toll" : null));
+        results.push(tandaiOsm(buildRouteMeta(r.legs, coords, r.summary, state.mode, i, compareTolls ? "toll" : null), r.sumberOsm));
       });
 
       if (compareTolls) {
-        const noToll = await directionsRequest(state.origin, state.destination, [], travelMode, false, true);
+        const noToll = await ruteSegmen(ujung, 0, travelMode, false, true, catatanOsm);
         noToll.routes.forEach((r, i) => {
           const coords = r.overview_path.map((p) => [p.lat(), p.lng()]);
-          results.push(buildRouteMeta(r.legs, coords, r.summary, state.mode, results.length + i, "no-toll"));
+          results.push(tandaiOsm(buildRouteMeta(r.legs, coords, r.summary, state.mode, results.length + i, "no-toll"), r.sumberOsm));
         });
       }
     } else {
       const points = [state.origin, ...state.waypoints, state.destination];
 
-      const primaryCombos = await computeWaypointRouteCombos(points, travelMode, false, provideAlternatives);
+      const primaryCombos = await computeWaypointRouteCombos(points, travelMode, false, provideAlternatives, catatanOsm);
       primaryCombos.forEach((combo, i) => {
-        results.push(buildRouteMeta(combo.legs, combo.coordinates, combo.summary, state.mode, i, compareTolls ? "toll" : null));
+        results.push(tandaiOsm(buildRouteMeta(combo.legs, combo.coordinates, combo.summary, state.mode, i, compareTolls ? "toll" : null), combo.sumberOsm));
       });
 
       if (compareTolls) {
-        const noTollCombos = await computeWaypointRouteCombos(points, travelMode, true, provideAlternatives);
+        const noTollCombos = await computeWaypointRouteCombos(points, travelMode, true, provideAlternatives, catatanOsm);
         noTollCombos.forEach((combo, i) => {
-          results.push(buildRouteMeta(combo.legs, combo.coordinates, combo.summary, state.mode, results.length + i, "no-toll"));
+          results.push(tandaiOsm(buildRouteMeta(combo.legs, combo.coordinates, combo.summary, state.mode, results.length + i, "no-toll"), combo.sumberOsm));
         });
       }
     }
@@ -222,10 +310,15 @@ async function findRoutes() {
     document.getElementById("exportPanel").hidden = false;
     clearAdvancedResults();
     clearUsulanPolylines();
-    setStatus(`${results.length} rute ditemukan`);
+    setStatus(`${results.length} rute ditemukan` + (catatanOsm.length ? " (sebagian dari OpenStreetMap)" : ""));
+    if (catatanOsm.length) {
+      toast(`Google tidak menemukan jalan untuk segmen ${catatanOsm.join(", ")}; segmen itu memakai rute OpenStreetMap ` +
+        "(perkiraan, bisa melewati jalan kebun/non-publik). Periksa di peta sebelum dipakai.");
+    }
   } catch (err) {
     console.error(err);
-    toast(`Gagal menghitung rute: ${err}`, true);
+    const pesan = err && err.message ? err.message : (DIRECTIONS_STATUS_TEKS[err] || err);
+    toast(`Gagal menghitung rute: ${pesan}`, true);
     setStatus("Gagal menghitung rute");
   }
 }

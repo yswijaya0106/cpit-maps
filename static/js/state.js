@@ -301,7 +301,8 @@ function toast(msg, isError = false) {
   el.hidden = false;
   el.classList.toggle("error", isError);
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => (el.hidden = true), 3800);
+  // pesan panjang (mis. segmen rute yg gagal / memakai OSM) butuh waktu baca lebih lama
+  toast._t = setTimeout(() => (el.hidden = true), Math.min(12000, Math.max(3800, String(msg).length * 55)));
 }
 
 function setStatus(msg) {

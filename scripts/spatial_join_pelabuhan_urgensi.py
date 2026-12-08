@@ -422,10 +422,12 @@ def _isi_ruas_ijd_terdekat(force: bool):
       2. Prasaring provinsi (dinormalisasi) sebelum ST_DWithin -- turun
          kandidat/pelabuhan dari ~3.000 jadi puluhan. Kombinasi keduanya:
          <0.1s per grup hirarki (diukur), dari semula timeout.
-      Tabel TEMP di-scope ke SATU koneksi (SATU `with db_cursor()` di
+      Tabel TEMP di-scope ke SATU transaksi (SATU `with db_cursor()` di
       SELURUH fungsi ini, bukan per grup hirarki spt fungsi lain di file
-      ini) krn TEMP TABLE hilang saat koneksi ditutup -- db_cursor() buka
-      koneksi baru tiap dipanggil (lihat db.py).
+      ini) dan dibuat ON COMMIT DROP: db_cursor() kini meminjam koneksi
+      dari pool (db.py) yg dipakai ulang, jadi TEMP TABLE TIDAK lagi hilang
+      sendiri saat blok selesai -- tanpa ON COMMIT DROP panggilan kedua di
+      proses yg sama gagal "relation already exists".
 
     ASUMSI/keterbatasan (didokumentasikan, bukan disembunyikan):
     prasaring provinsi bisa melewatkan ruas yg sebenarnya lebih dekat tapi
@@ -439,7 +441,7 @@ def _isi_ruas_ijd_terdekat(force: bool):
     with db_cursor() as cur:
         cur.execute(
             f"""
-            CREATE TEMP TABLE tmp_ruas_ijd AS
+            CREATE TEMP TABLE tmp_ruas_ijd ON COMMIT DROP AS
             SELECT id, nama_ruas, {norm_r} AS provinsi_norm, kondisi_baik_km, kondisi_sedang_km,
                    kondisi_ringan_km, kondisi_berat_km, lebar_jalan_m,
                    ST_Simplify(ST_SetSRID(ST_GeomFromGeoJSON(geom_geojson), 4326), %(tol)s) AS g
@@ -531,7 +533,7 @@ def _isi_jalan_terdekat(force: bool):
             cur.execute(f"ALTER TABLE pelabuhan_daerah ADD COLUMN IF NOT EXISTS {kol} {tipe}")
         cur.execute(
             f"""
-            CREATE TEMP TABLE tmp_jalan AS
+            CREATE TEMP TABLE tmp_jalan ON COMMIT DROP AS
             SELECT 'Nasional' AS jaringan, attrs->>'LINKID' AS kode, NULLIF(trim(attrs->>'LINK_NAME'), '') AS nama,
                    'Jalan Nasional' || COALESCE(' · ' || NULLIF({fungsi_nas}, ''), '')
                      || COALESCE(' · Kelas ' || NULLIF(attrs->>'ROAD_CLASS', ''), '') AS klasifikasi, geom

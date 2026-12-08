@@ -10633,9 +10633,14 @@ async def _bersihkan_chat_log_lama():
     try:
         with db_cursor() as cur:
             cur.execute("SELECT to_regclass('public.chat_log') AS t")
-            if cur.fetchone()["t"]:
-                # kolom baru (mis. biaya_usd utk cek kuota) sudah ada sebelum pertanyaan pertama
+            ada = bool(cur.fetchone()["t"])
+        if ada:
+            # kolom baru (mis. biaya_usd utk cek kuota) sudah ada sebelum pertanyaan pertama. Transaksi
+            # SENDIRI yg singkat: ALTER TABLE memegang kunci eksklusif chat_log sampai commit -- jangan
+            # sampai ikut tertahan selama DELETE retensi di bawah (worker lain menunggu).
+            with db_cursor() as cur:
                 cur.execute(_CHAT_LOG_SCHEMA_PATH.read_text(encoding="utf-8"))
+            with db_cursor() as cur:
                 cur.execute("DELETE FROM chat_log WHERE waktu < now() - make_interval(days => %s)",
                             (_CHAT_LOG_RETENSI_HARI,))
     except Exception as e:
@@ -10737,7 +10742,9 @@ def _jawab_chat(siap: dict) -> dict:
     try:
         reply, actions, meta = chat_providers._call_chat(siap["messages"], siap["context"], pengguna, peran)
     except HTTPException as e:
-        _catat_chat_log(pengguna, peran, pertanyaan, galat=str(e.detail)[:4000])
+        # biaya percobaan yg gagal/dihentikan tetap dihitung kuota harian (chat_kuota.pemakaian)
+        _catat_chat_log(pengguna, peran, pertanyaan, meta={"biaya_usd": chat_providers.biaya_pertanyaan_gagal()},
+                        galat=str(e.detail)[:4000])
         raise
     log_id = _catat_chat_log(pengguna, peran, pertanyaan, meta, actions)
     # Ke frontend cukup yg perlu ditampilkan; daftar tool/SQL lengkap ada di chat_log.

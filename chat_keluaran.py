@@ -11,6 +11,7 @@ selalu melampirkan tabel datanya."""
 import io
 import math
 import re
+import threading
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 from xml.sax.saxutils import escape
@@ -89,6 +90,8 @@ def siapkan_seri(ds, jenis, kolom_label, kolom_nilai, urutan="asli", maks_katego
     batas = int(maks_kategori) if maks_kategori else _MAKS_KATEGORI.get(jenis, 30)
     terpotong = 0
     if jenis == "pie":
+        # tiap irisan butuh warna palet sendiri (urutan tetap, tidak diputar ulang) -> sisanya ke 'Lainnya'
+        batas = max(1, min(batas, len(PALET)))
         rows = sorted(rows, key=lambda r: _angka(r[iv[0]]) or 0, reverse=True)
         sisa = rows[batas:]
         rows = rows[:batas]
@@ -109,9 +112,19 @@ def siapkan_seri(ds, jenis, kolom_label, kolom_nilai, urutan="asli", maks_katego
             "nilai": [[_angka(r[i]) for r in rows] for i in iv], "terpotong": terpotong}
 
 
+_KUNCI_GAMBAR = threading.Lock()
+
+
 def gambar_grafik(ds, jenis="bar", kolom_label=None, kolom_nilai=None, judul=None, urutan="asli",
                   maks_kategori=None) -> bytes:
-    """PNG 1600x900 (150 dpi) siap tempel ke laporan/slide."""
+    """PNG 1600x900 (150 dpi) siap tempel ke laporan/slide. pyplot & rcParams bersifat global dan tidak
+    aman antar-thread, sedangkan jawaban chat kini berjalan paralel (chat_tugas + threadpool) -> satu
+    grafik digambar sekaligus (~0,2 dtk per grafik, tak terasa)."""
+    with _KUNCI_GAMBAR:
+        return _gambar_grafik(ds, jenis, kolom_label, kolom_nilai, judul, urutan, maks_kategori)
+
+
+def _gambar_grafik(ds, jenis, kolom_label, kolom_nilai, judul, urutan, maks_kategori) -> bytes:
     import matplotlib
 
     matplotlib.use("Agg")

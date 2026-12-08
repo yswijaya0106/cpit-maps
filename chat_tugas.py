@@ -21,8 +21,11 @@ from typing import Any, Callable, Dict, Optional
 ROOT = Path(__file__).resolve().parent
 DIR_TUGAS = ROOT / ".cache" / "chat_tugas"
 _ID_RE = re.compile(r"^[a-f0-9]{16}$")
-MAKS_UMUR_DETIK = 24 * 3600
+# 1 jam (dulu 24 jam): hasil bisa memuat hasil Google Places (nama/alamat) yang tidak boleh disimpan lama
+# (places_google.py). Tugas yg masih berjalan aman: detak memperbarui berkasnya tiap DETAK_DETIK.
+MAKS_UMUR_DETIK = 3600
 MAKS_LANGKAH = 60
+DETAK_DETIK = 30
 
 
 def _p(tugas_id: str, akhiran: str = ".json") -> Path:
@@ -47,11 +50,10 @@ def _bersihkan_lama() -> None:
 
 
 def batas_macet_detik() -> float:
-    """Tugas 'berjalan' tanpa kabar selama ini dianggap putus (server dimulai ulang /
-    worker mati): batas waktu pertanyaan + satu panggilan LLM terlama (300 dtk) + cadangan."""
-    import chat_kuota
-
-    return (chat_kuota.batas_detik_pertanyaan() or 600) + 360
+    """Tugas 'berjalan' tanpa detak selama ini dianggap putus (server dimulai ulang / worker mati).
+    Detak (jalankan) jalan tiap DETAK_DETIK selama thread hidup -- terlepas dari langkah berulang,
+    panggilan LLM yg lama, atau batas per pertanyaan = 0 (tanpa batas)."""
+    return DETAK_DETIK * 6
 
 
 class Tugas:
@@ -69,11 +71,20 @@ class Tugas:
         with self._kunci:
             daftar = self.data["langkah"]
             if daftar and daftar[-1]["teks"] == teks:
-                return  # langkah yg sama berturut-turut (mis. 3 query) tidak diulang
-            daftar.append({"t": round(time.time() - self.data["mulai"], 1), "teks": teks})
+                return  # langkah yg sama berturut-turut (mis. 3 query) tidak diulang; tetap hidup lewat detak
+            # nomor urut tetap naik walau daftar dipangkas -> browser (sejak=n) tidak macet setelah MAKS_LANGKAH
+            n = self.data.get("jumlah_langkah", 0) + 1
+            self.data["jumlah_langkah"] = n
+            daftar.append({"n": n, "t": round(time.time() - self.data["mulai"], 1), "teks": teks})
             del daftar[:-MAKS_LANGKAH]
             self.data["diperbarui"] = time.time()
             _tulis(self.data)
+
+    def detak(self) -> None:
+        with self._kunci:
+            if self.data["status"] == "berjalan":
+                self.data["diperbarui"] = time.time()
+                _tulis(self.data)
 
     def selesai(self, hasil: Dict[str, Any]) -> None:
         with self._kunci:
@@ -116,7 +127,8 @@ def baca(tugas_id: str, pengguna: Optional[str], sejak: int = 0) -> Optional[Dic
         tugas["galat"] = {"kode": 503, "detail": "Proses jawaban terputus (server dimulai ulang). Coba kirim lagi."}
     sejak = max(0, int(sejak or 0))
     return {"id": tugas["id"], "status": tugas["status"], "detik": round(time.time() - tugas["mulai"], 1),
-            "langkah": tugas["langkah"][sejak:], "jumlah_langkah": len(tugas["langkah"]),
+            "langkah": [x for x in tugas["langkah"] if x.get("n", 0) > sejak],
+            "jumlah_langkah": tugas.get("jumlah_langkah", len(tugas["langkah"])),
             "hasil": tugas.get("hasil"), "galat": tugas.get("galat")}
 
 
@@ -132,7 +144,19 @@ def batalkan(tugas_id: str, pengguna: Optional[str]) -> bool:
 
 def jalankan(tugas: Tugas, kerja: Callable[[Tugas], Dict[str, Any]],
              saat_selesai: Optional[Callable[[], None]] = None) -> threading.Thread:
-    """kerja(tugas) -> hasil (dict) di thread daemon; HTTPException -> galat dgn kodenya."""
+    """kerja(tugas) -> hasil (dict) di thread daemon; HTTPException -> galat dgn kodenya. Thread detak
+    terpisah memperbarui berkas tiap DETAK_DETIK selama kerja berjalan (lihat batas_macet_detik)."""
+    henti = threading.Event()
+
+    def _detak():
+        while not henti.wait(DETAK_DETIK):
+            try:
+                tugas.detak()
+            except OSError as e:  # disk penuh dsb.: jangan matikan pelaksana
+                print(f"  [chat] detak tugas {tugas.id} gagal: {e}")
+
+    threading.Thread(target=_detak, name=f"chat-detak-{tugas.id}", daemon=True).start()
+
     def _jalan():
         try:
             tugas.selesai(kerja(tugas))
@@ -143,6 +167,7 @@ def jalankan(tugas: Tugas, kerja: Callable[[Tugas], Dict[str, Any]],
                 print(f"  [chat] tugas {tugas.id} gagal: {e}")
             tugas.gagal(kode, str(detail), "dibatalkan" if kode == 499 else "galat")
         finally:
+            henti.set()
             if saat_selesai:
                 saat_selesai()
 

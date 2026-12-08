@@ -27,7 +27,12 @@ ATRIBUSI = "Google Maps"
 
 
 class GalatPlaces(RuntimeError):
-    pass
+    """terkirim=True bila permintaan sudah sampai ke Google (ditagih walau gagal); False bila berhenti
+    sebelum mengirim (kunci kosong, koneksi gagal)."""
+
+    def __init__(self, pesan: str, terkirim: bool = False):
+        super().__init__(pesan)
+        self.terkirim = terkirim
 
 
 def kunci_api() -> str:
@@ -98,5 +103,5 @@ def cari(kueri: str, lat=None, lon=None, radius_km=None, jenis=None, maks=None, 
             pesan = resp.json().get("error", {}).get("message") or resp.text[:300]
         except ValueError:
             pesan = resp.text[:300]
-        raise GalatPlaces(f"Google Places menolak permintaan ({resp.status_code}): {pesan}")
+        raise GalatPlaces(f"Google Places menolak permintaan ({resp.status_code}): {pesan}", terkirim=True)
     return urai_hasil(resp.json(), lat, lon, radius_km)

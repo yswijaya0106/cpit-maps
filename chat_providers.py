@@ -888,6 +888,13 @@ def _lapor(teks: str) -> None:
             print(f"  [chat] laporan langkah gagal: {e}")
 
 
+def biaya_pertanyaan_gagal() -> float:
+    """Perkiraan biaya pertanyaan yg BERAKHIR GAGAL (499/429/502) di thread ini: semua percobaan provider
+    sudah dijumlahkan ke _BIAYA_SEBELUMNYA oleh _call_chat. app._jawab_chat mencatatnya ke chat_log.biaya_usd
+    supaya kuota harian juga menghitung pertanyaan mahal yg dihentikan/gagal."""
+    return round(_BIAYA_SEBELUMNYA.get() or 0.0, 6)
+
+
 def _batas_habis() -> Optional[str]:
     cek = _CEK_BATAL.get()
     if cek is not None and cek():
@@ -1636,16 +1643,25 @@ def _tool_cari_tempat(kueri=None, lat=None, lon=None, radius_km=None, jenis=None
         lon = float(lon) if lon is not None else None
     except (TypeError, ValueError):
         return {"error": "lat/lon harus angka (derajat desimal)"}
+    try:  # validasi SEBELUM mengirim: '5 km' dsb. -> error ke model, tidak ditagih
+        radius_km = float(radius_km) if radius_km not in (None, "") else None
+        maks = int(maks) if maks not in (None, "") else None
+    except (TypeError, ValueError):
+        return {"error": "radius_km harus angka (km) dan maks bilangan bulat"}
     if (lat is None) != (lon is None) or (lat is not None and not (-90 <= lat <= 90 and -180 <= lon <= 180)):
         return {"error": "Isi lat DAN lon (derajat desimal, WGS84), atau kosongkan keduanya"}
+    def _tagih():
+        if jejak is not None:  # permintaan yg sampai ke Google ditagih walau hasilnya kosong/ditolak
+            jejak["pencarian_places"] += 1
+            jejak["biaya_usd"] += chat_kuota.harga_places()
+
     try:
         tempat = places_google.cari(kueri, lat, lon, radius_km, jenis, maks, urut_jarak=urut == "jarak")
     except places_google.GalatPlaces as e:
+        if e.terkirim:
+            _tagih()
         return {"error": str(e)}
-    finally:
-        if jejak is not None:  # permintaan tetap ditagih walau hasilnya kosong
-            jejak["pencarian_places"] += 1
-            jejak["biaya_usd"] += chat_kuota.harga_places()
+    _tagih()
     pusat = {"lat": lat, "lon": lon, "radius_km": radius_km or 10} if lat is not None else None
     if tempat:
         actions.append({"nama": "tampilkan_tempat", "argumen": {
@@ -2016,7 +2032,7 @@ def _jalankan_tool(name: str, args: dict, actions: list) -> dict:
         if name in _TOOLS_NEED_ACTIONS_PARAM:
             return fn(actions=actions, **args)
         return fn(**args)
-    except TypeError as e:  # model mengirim argumen yg tidak dikenal -> balas error, bukan crash seluruh chat
+    except (TypeError, ValueError) as e:  # argumen tak dikenal / angka tak valid ('5 km') -> balas error, bukan crash
         return {"error": f"Argumen fungsi {name} tidak valid: {e}"}
 
 
@@ -2903,8 +2919,10 @@ def _call_chat(messages: List, context: Optional[dict], pengguna: Optional[str] 
         try:
             teks, actions = call(messages, context)
         except _Dibatalkan:
+            _BIAYA_SEBELUMNYA.set(_BIAYA_SEBELUMNYA.get() + jejak["biaya_usd"])  # tetap terbayar -> biaya_pertanyaan()
             raise HTTPException(499, "Dihentikan oleh pengguna.")
         except _BatasPertanyaan as e:  # provider lain akan sama-sama melewati batas -> berhenti di sini
+            _BIAYA_SEBELUMNYA.set(_BIAYA_SEBELUMNYA.get() + jejak["biaya_usd"])
             print(f"  [chat] {name}: {e}")
             raise HTTPException(429, "Pertanyaan dihentikan karena melewati batas waktu/biaya per pertanyaan. "
                                      "Coba persempit pertanyaannya (mis. satu provinsi atau satu topik).")

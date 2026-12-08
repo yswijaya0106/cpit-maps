@@ -10,6 +10,7 @@ DIV, dst.) yang perlu ditulis ulang satu-satu di titik pemakaiannya."""
 import atexit
 import os
 import threading
+import time
 from contextlib import contextmanager
 
 import psycopg
@@ -96,16 +97,31 @@ def _koneksi_langsung():
         conn.close()
 
 
+# Pool yg sama sekali tak punya koneksi (DB/tunnel mati) membuat SETIAP db_cursor() menunggu
+# PG_POOL_TIMEOUT dulu sebelum mencoba langsung -- endpoint yg bisa jalan tanpa DB jadi lambat.
+# Setelah satu timeout seperti itu, pool dilewati sementara (langsung = gagal cepat spt dulu).
+_LEWATI_POOL_DETIK = 30
+_lewati_pool_sampai = 0.0
+
+
 @contextmanager
 def db_cursor():
     """Cursor dict_row dalam satu transaksi: commit bila blok selesai normal,
     rollback bila exception. Koneksi diambil dari pool proses ini."""
-    try:
-        ctx = _get_pool().connection(timeout=PG_POOL_TIMEOUT)
-        conn = ctx.__enter__()
-    except PoolTimeout:
+    global _lewati_pool_sampai
+    if time.monotonic() < _lewati_pool_sampai:
         ctx = _koneksi_langsung()
         conn = ctx.__enter__()
+    else:
+        try:
+            pool = _get_pool()
+            ctx = pool.connection(timeout=PG_POOL_TIMEOUT)
+            conn = ctx.__enter__()
+        except PoolTimeout:
+            if pool.get_stats().get("pool_size", 0) == 0:  # bukan pool penuh: memang tak bisa konek
+                _lewati_pool_sampai = time.monotonic() + _LEWATI_POOL_DETIK
+            ctx = _koneksi_langsung()
+            conn = ctx.__enter__()
     try:
         with conn.cursor() as cur:
             yield cur

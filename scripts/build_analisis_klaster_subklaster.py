@@ -167,7 +167,7 @@ CREATE TABLE IF NOT EXISTS subklaster_analisis_transportasi (
     # (/api/data/tables menghitung COUNT(*) tiap tabel), yg jadi tampak tidak bisa diklik.
     with db_cursor() as cur:
         cur.execute(f"""
-            CREATE TEMP TABLE tmp_jalan_subklaster AS
+            CREATE TEMP TABLE tmp_jalan_subklaster ON COMMIT DROP AS
             SELECT 'Nasional' AS jaringan, attrs->>'LINKID' AS kode,
                    NULLIF(trim(attrs->>'LINK_NAME'), '') AS nama,
                    'Jalan Nasional' || COALESCE(' - ' || NULLIF({FUNGSI_NAS_SQL}, ''), '') AS klasifikasi,
@@ -211,7 +211,7 @@ CREATE TABLE IF NOT EXISTS subklaster_analisis_transportasi (
         # dalam loop per-subklaster) -- ST_Collect atas ~11.612 ruas nasional itu mahal; dipanggil
         # 32x dlm loop (versi awal) bikin skrip nyaris tak selesai dlm 280 dtk.
         cur.execute("""
-            CREATE TEMP TABLE tmp_koridor_subklaster AS
+            CREATE TEMP TABLE tmp_koridor_subklaster ON COMMIT DROP AS
             SELECT attrs->>'NO_KORIDOR' AS no_koridor, MAX(attrs->>'NAMA_KORID') AS nama_koridor, ST_Collect(geom) AS geom
             FROM map_layers WHERE layer = 'PETA KORIDOR' AND attrs->>'NO_KORIDOR' IS NOT NULL
             GROUP BY 1

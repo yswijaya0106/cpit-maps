@@ -215,7 +215,10 @@
   pertanyaan: Kabupaten/kota mana yang jumlah penumpang domestik bandaranya per jiwa penduduk paling tinggi, dan berapa penumpang per jiwanya?
   harus_memakai: [lalu_lintas_udara_bandara]
   teks_wajib: [Tangerang]
-  angka: [{nilai: 12.35, abs: 0.02}]
+  # Dihitung ulang 8 Des 2026 (disetujui pengguna): penumpang domestik datang+berangkat Jan-Okt 2026
+  # 24.673.860 / penduduk 1.976.599 = 12,483. Kunci lama 12,35 (7 Okt) dibuat sebelum data Oktober masuk;
+  # perbarui lagi bila lalu_lintas_udara_bandara bertambah periode.
+  angka: [{nilai: 12.48, abs: 0.02}]
 
 - id: q32
   kategori: lintas-tabel

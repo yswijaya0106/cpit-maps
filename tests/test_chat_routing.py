@@ -447,3 +447,50 @@ def test_penolakan_kategori_lain_pesan_umum(klien):
     klien({"m": [tolak]})
     teks, _ = cp._call_claude("kunci", "m", _pesan(), None)
     assert teks == cp._PESAN_PENOLAKAN_MODEL[None]
+
+
+# ---------- tool sesuai kebutuhan ----------
+
+def _aktif(*teks, context=None):
+    return cp._nama_tool_aktif([SimpleNamespace(role="user", text=t) for t in teks], context)
+
+
+@pytest.mark.parametrize("pertanyaan,harus_ada,tidak_ada", [
+    ("berapa usulan IJD di Aceh?", {"jalankan_query_sql", "buat_grafik", "tampilkan_di_peta"},
+     {"buat_laporan", "buat_shp", "cari_tempat", "rute_jalan", "baca_dokumen_lampiran"}),
+    ("buatkan laporan PDF usulan Aceh", {"buat_laporan", "buat_excel", "buat_shp", "buat_gambar_grafik"},
+     {"cari_tempat"}),
+    ("ekspor pelabuhan Sumut ke shapefile", {"buat_shp"}, {"rute_jalan"}),
+    ("cari SPBU terdekat dari pelabuhan Belawan", {"cari_tempat"}, {"buat_laporan"}),
+    ("berapa waktu tempuh dari bandara ke pelabuhan Ternate?", {"rute_jalan"}, {"buat_excel"}),
+])
+def test_kelompok_tool_sesuai_pertanyaan(pertanyaan, harus_ada, tidak_ada):
+    a = _aktif(pertanyaan)
+    assert harus_ada <= a and not (tidak_ada & a)
+
+
+def test_tool_lampiran_hanya_bila_ada_lampiran():
+    assert "baca_dokumen_lampiran" in _aktif("ringkas ini", context={"lampiran_pengguna": {"berkas": []}})
+    assert "baca_dokumen_lampiran" not in _aktif("ringkas ini")
+
+
+def test_lanjutan_tetap_bawa_kelompok_dari_2_pertanyaan_sebelumnya():
+    assert "buat_laporan" in _aktif("tampilkan usulan Aceh", "buat laporan Word-nya", "tambahkan grafik")
+
+
+def test_tool_semua_lewat_env(monkeypatch):
+    monkeypatch.setenv("CHAT_TOOL_SEMUA", "1")
+    assert _aktif("halo") == set(cp._SEMUA_NAMA_TOOL)
+
+
+def test_subset_claude_cache_di_tool_terakhir_dan_urutan_tetap():
+    daftar = cp._claude_tools_aktif([SimpleNamespace(role="user", text="berapa usulan di Aceh")], None)
+    nama = [t["name"] for t in daftar]
+    assert nama == [t["name"] for t in cp.CLAUDE_TOOLS if t["name"] in set(nama)]  # urutan asli (stabil utk cache)
+    assert daftar[-1]["cache_control"] == cp._CACHE_STATIS
+    assert sum(1 for t in daftar if "cache_control" in t) == 1
+
+
+def test_tool_tak_disertakan_tetap_bisa_dijalankan(monkeypatch):
+    # model memanggil buat_shp dari riwayat walau kelompok berkas tidak ikut -> dispatch tetap jalan
+    assert "buat_shp" in cp.CHAT_TOOL_DISPATCH

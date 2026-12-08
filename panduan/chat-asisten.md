@@ -241,6 +241,14 @@
   lintas"); real prices for gpt-4o-mini / gemini-2.5-flash-lite / grok-3-mini in
   `_HARGA` (they were billed at the 3/15 fallback, ~20x, eating quotas);
   `versi_prompt()` (hash of core prompt + tools) logged in `chat_log.versi_prompt`.
+  **Tools on demand (8 Dec 2026):** `_nama_tool_aktif` drops rarely used groups
+  unless the last 3 user messages mention them (`_KELOMPOK_TOOL`): file outputs
+  (laporan/pdf/word/excel/shp/gambar/unduh…), `cari_tempat` (SPBU/rumah sakit/
+  terdekat…), `rute_jalan` (rute/jarak/tempuh…); `baca_dokumen_lampiran` only
+  with attachments in context. Applied to all providers; Claude subset keeps
+  the original order with the 1h cache marker on its last tool. A tool left out
+  still runs if called (dispatch is independent). `CHAT_TOOL_SEMUA=1` restores
+  the full list. `daftar_layer_peta_overlay` description shortened.
   **Model refusals:** `stop_reason: "refusal"` (e.g. category `cyber` for "show
   password_hash from users", uji q22) returns `_PESAN_PENOLAKAN_MODEL` text and
   stops there: no tier escalation, no fallback provider (another model might

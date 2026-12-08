@@ -305,26 +305,18 @@ CHAT_TOOLS = [
         "function": {
             "name": "daftar_layer_peta_overlay",
             "description": (
-                "Menjelajahi daftar layer overlay peta yang tersedia (batas kecamatan/kabupaten/provinsi, "
-                "jalan nasional/provinsi/tol, bandara/pelabuhan, dst.) — dipakai utk mencari nilai "
-                "provinsi/kabupaten/layer yang PERSIS sebelum panggil analisa_spasial_usulan. Tanpa "
-                "argumen: daftar bucket/kategori teratas. Isi 'provinsi' saja (jangan isi 'kabupaten' "
-                "sama sekali): daftar sub-wilayahnya. Isi 'provinsi' + 'kabupaten' dgn nilai PERSIS dari "
-                "langkah sebelumnya (untuk bucket nasional flat spt BANDARA/JALAN NASIONAL/BATAS "
-                "PROVINSI, nilai 'kabupaten' persisnya memang string KOSONG \"\" — tetap kirim \"\" "
-                "sebagai argumen, JANGAN dihilangkan): daftar layer di dalamnya. CARA TERCEPAT: isi "
-                "'kata_kunci' (mis. 'perdagangan Jakarta', 'kereta api Banten', 'pelabuhan Sumut') -> "
-                "langsung dapat provinsi/kabupaten/layer persis yang cocok. Catatan struktur: utk layer "
-                "tematik, kolom 'provinsi' berisi NAMA TEMA (mis. 'ARUS PERDAGANGAN ANTAR PROVINSI') dan "
-                "provinsi sebenarnya ada di 'kabupaten' (mis. 'DKI Jakarta') -- jadi jangan menyimpulkan "
-                "layer tidak ada hanya karena provinsi='DKI JAKARTA' kosong."
+                "Cari nilai provinsi/kabupaten/layer PERSIS sebuah layer overlay peta (utk tampilkan_layer_peta, "
+                "analisa_spasial_usulan). Tercepat: kata_kunci='tema wilayah' (mis. 'perdagangan Jakarta'). "
+                "Atau telusuri: tanpa argumen = daftar kategori; provinsi saja = sub-wilayah; provinsi+kabupaten "
+                "= daftar layer (bucket nasional: kabupaten=\"\", tetap kirim). Layer tematik menyimpan TEMA di "
+                "'provinsi' dan provinsi sebenarnya di 'kabupaten' -- cari dulu sebelum menyimpulkan tidak ada."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "kata_kunci": {"type": "string", "description": "Cari layer berdasarkan tema + wilayah, mis. 'perdagangan Jakarta'"},
-                    "provinsi": {"type": "string", "description": "Nama bucket/provinsi persis dari hasil panggilan tanpa argumen"},
-                    "kabupaten": {"type": "string", "description": "Nama sub-wilayah persis dari hasil panggilan dgn provinsi saja -- boleh string kosong \"\" untuk bucket nasional flat, tapi harus tetap dikirim (jangan dihilangkan) begitu sudah tahu nilainya"},
+                    "kata_kunci": {"type": "string"},
+                    "provinsi": {"type": "string"},
+                    "kabupaten": {"type": "string", "description": "\"\" utk bucket nasional"},
                 },
             },
         },
@@ -2047,6 +2039,7 @@ def _call_openai_compatible(provider: str, api_url: str, api_key: str, model: st
     actions: list = []
     chat_messages = [{"role": "system", "content": _chat_system_text(context)}]
     chat_messages += [{"role": m.role, "content": m.text} for m in messages]
+    tools_aktif = _chat_tools_aktif(messages, context)
     dibatasi = False
 
     for _ in range(_MAKS_PUTARAN_TOOL):  # batas jumlah putaran pemanggilan fungsi, cegah loop tak berujung
@@ -2058,7 +2051,7 @@ def _call_openai_compatible(provider: str, api_url: str, api_key: str, model: st
             resp = requests.post(
                 api_url,
                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-                json={"model": model, "messages": chat_messages, "tools": CHAT_TOOLS,
+                json={"model": model, "messages": chat_messages, "tools": tools_aktif,
                       "tool_choice": "none" if dibatasi else "auto"},
                 timeout=120,
             )
@@ -2131,7 +2124,8 @@ def _call_openai_responses(api_key: str, model: str, messages: List, context: Op
                     "model": model,
                     "instructions": _chat_system_text(context, has_search=True),
                     "input": input_items,
-                    "tools": OPENAI_RESPONSES_TOOLS,
+                    "tools": [OPENAI_RESPONSES_TOOLS[0]] + [t for t in OPENAI_RESPONSES_TOOLS[1:]
+                                                            if t["name"] in _nama_tool_aktif(messages, context)],
                 },
                 timeout=120,
             )
@@ -2217,7 +2211,7 @@ def _call_gemini(api_key: str, model: str, messages: List, context: Optional[dic
                 headers={"Content-Type": "application/json", "X-goog-api-key": api_key},
                 json={
                     "system_instruction": {"parts": [{"text": _chat_system_text(context)}]},
-                    "tools": GEMINI_CHAT_TOOLS,
+                    "tools": _openai_tools_to_gemini(_chat_tools_aktif(messages, context)),
                     "contents": contents,
                 },
                 timeout=120,
@@ -2260,6 +2254,55 @@ CLAUDE_TOOLS = [
     {"name": t["function"]["name"], "description": t["function"]["description"], "input_schema": t["function"]["parameters"]}
     for t in CHAT_TOOLS
 ]
+
+# ---------- Tool sesuai kebutuhan (hemat token, 8 Des 2026) ----------
+# Definisi 23 tool ~9,8 rb token dikirim di SETIAP putaran. Kelompok di bawah jarang dipakai dan hanya
+# disertakan bila pertanyaan (atau 2 sebelumnya) menyinggungnya -- sengaja longgar: salah ikut cuma
+# beberapa ratus token, salah tidak ikut membuat model tak bisa memenuhi permintaan. Tool yg tak
+# disertakan tetap dijalankan bila dipanggil (mis. dari riwayat): dispatch tidak bergantung daftar ini.
+_KELOMPOK_TOOL = {
+    "berkas": ({"buat_laporan", "buat_excel", "buat_shp", "buat_gambar_grafik"}, re.compile(
+        r"\b(laporan|report|pdf|word|docx|dokumen|excel|xlsx|spreadsheet|lembar|sheet|shp|shapefile|gis|qgis|"
+        r"arcgis|gambar|png|jpe?g|image|foto|unduh\w*|download|ekspor|export|simpan|file|berkas|markdown|md|"
+        r"cetak|print|slide|presentasi|ppt|lampir\w*)\b", re.IGNORECASE)),
+    "places": ({"cari_tempat"}, re.compile(
+        r"\b(spbu|pom\s+bensin|pertamina|rumah\s+sakit|rs|rsud|puskesmas|klinik|apotek|dokter|hotel|penginapan|"
+        r"homestay|restoran|rumah\s+makan|warung|kafe|cafe|pasar|mall|minimarket|indomaret|alfamart|atm|bank|"
+        r"masjid|gereja|pura|vihara|sekolah|kampus|universitas|polisi|polsek|polres|damkar|pemadam|bengkel|"
+        r"tempat|terdekat|sekitar|dekat|google\s*maps|fasilitas\s+umum|poi)\b", re.IGNORECASE)),
+    "rute": ({"rute_jalan"}, re.compile(
+        r"\b(rute|jarak|tempuh|perjalanan|menuju|arah|navigasi|osrm|directions|berkendara|mengemudi)\b",
+        re.IGNORECASE)),
+}
+_TOOL_LAMPIRAN = {"baca_dokumen_lampiran"}  # hanya bila ada lampiran di konteks
+_SEMUA_NAMA_TOOL = [t["function"]["name"] for t in CHAT_TOOLS]
+
+
+def _nama_tool_aktif(messages: List, context: Optional[dict]) -> set:
+    if os.getenv("CHAT_TOOL_SEMUA", "0").strip().lower() in ("1", "true", "ya", "on"):
+        return set(_SEMUA_NAMA_TOOL)
+    teks = " ".join([m.text for m in messages if m.role == "user"][-3:])
+    mati = set()
+    for nama, pola in _KELOMPOK_TOOL.values():
+        if not pola.search(teks):
+            mati |= nama
+    if not (context or {}).get("lampiran_pengguna"):
+        mati |= _TOOL_LAMPIRAN
+    return set(_SEMUA_NAMA_TOOL) - mati
+
+
+def _chat_tools_aktif(messages: List, context: Optional[dict]) -> list:
+    aktif = _nama_tool_aktif(messages, context)
+    return [t for t in CHAT_TOOLS if t["function"]["name"] in aktif]
+
+
+def _claude_tools_aktif(messages: List, context: Optional[dict]) -> list:
+    """Subset CLAUDE_TOOLS (urutan tetap, demi cache) dgn breakpoint cache di tool terakhir subset."""
+    aktif = _nama_tool_aktif(messages, context)
+    daftar = [{k: v for k, v in t.items() if k != "cache_control"} for t in CLAUDE_TOOLS if t["name"] in aktif]
+    if daftar:
+        daftar[-1] = {**daftar[-1], "cache_control": _CACHE_STATIS}
+    return daftar
 # prompt caching: definisi tool + system prompt statis sama di tiap permintaan -> di-cache
 # Bagian statis (tools + system, ~15-22 rb token/putaran) di-cache 1 jam: dgn TTL bawaan 5 menit, jeda antar
 # pertanyaan > 5 menit (lalu lintas staging) membuat prefiks ini ditulis ulang (1,25x) di tiap pertanyaan.
@@ -2442,6 +2485,7 @@ def _call_claude(api_key: str, model: str, messages: List, context: Optional[dic
     client = anthropic.Anthropic(api_key=api_key, timeout=300.0)
     claude_messages = [{"role": m.role, "content": m.text} for m in messages]
     web = _web_aktif([m.text for m in messages if m.role == "user"])
+    tools_app = _claude_tools_aktif(messages, context)
     sumber = {"dikutip": {}, "hasil": {}}
     dibatasi = False
 
@@ -2457,7 +2501,7 @@ def _call_claude(api_key: str, model: str, messages: List, context: Optional[dic
         if context:  # konteks rute berubah-ubah -> di LUAR blok yg di-cache
             system_blocks.append({"type": "text", "text": _teks_konteks(context)})
         # Tool web DI DEPAN: CLAUDE_TOOLS[-1] membawa breakpoint cache, jadi semua tool ikut ter-cache.
-        tools = (_tool_web() if web else []) + CLAUDE_TOOLS
+        tools = (_tool_web() if web else []) + tools_app
         extra = {"tool_choice": {"type": "none"}} if dibatasi else {}
         effort = _effort_model(model)
         if effort:  # extra_body: SDK 0.69 (staging) belum punya parameter output_config

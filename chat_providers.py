@@ -15,8 +15,10 @@ import contextvars
 import json
 import os
 import re
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import List, Optional
@@ -1644,8 +1646,9 @@ def _tool_cari_tempat(kueri=None, lat=None, lon=None, radius_km=None, jenis=None
         return {"error": "Isi lat DAN lon (derajat desimal, WGS84), atau kosongkan keduanya"}
     def _tagih():
         if jejak is not None:  # permintaan yg sampai ke Google ditagih walau hasilnya kosong/ditolak
-            jejak["pencarian_places"] += 1
-            jejak["biaya_usd"] += chat_kuota.harga_places()
+            with _KUNCI_JEJAK:  # tool bisa jalan paralel
+                jejak["pencarian_places"] += 1
+                jejak["biaya_usd"] += chat_kuota.harga_places()
 
     try:
         tempat = places_google.cari(kueri, lat, lon, radius_km, jenis, maks, urut_jarak=urut == "jarak")
@@ -2031,6 +2034,39 @@ def _jalankan_tool(name: str, args: dict, actions: list) -> dict:
 # Analisis lintas data butuh banyak langkah (katalog -> kolom -> query -> tabel/grafik/peta/laporan).
 _MAKS_PUTARAN_TOOL = 12
 
+# Model sering meminta beberapa tool sekaligus dalam satu putaran (mis. 3 query yg tak saling bergantung).
+# Dulu dijalankan berurutan; kini paralel (maks CHAT_TOOL_PARALEL thread). Semua tool baca-saja & membuka
+# db_cursor() sendiri (pool PG_POOL_MAX=10 per proses), jadi aman berjalan bersamaan.
+# - contextvars (pengguna, peran, jejak, lampiran, laporan langkah, tombol Hentikan) TIDAK diwariskan ke thread
+#   pool -> tiap tugas dijalankan dlm salinan konteks thread pemanggil (copy_context).
+# - Tiap pemanggilan punya daftar aksi sendiri, lalu digabung sesuai URUTAN permintaan model -> kartu di chat
+#   tetap berurutan & deterministik walau selesainya acak.
+_KUNCI_JEJAK = threading.Lock()  # penambahan angka di jejak dari thread tool (mis. biaya Places)
+
+
+def _jalankan_tool_berurutan_atau_paralel(panggilan: list, actions: list) -> list:
+    """panggilan = [(nama, args)] -> [hasil] dgn urutan sama. Satu panggilan -> langsung, tanpa thread."""
+    if len(panggilan) <= 1:
+        return [_run_tool_call(n, a, actions) for n, a in panggilan]
+    maks = max(1, int(chat_kuota._f("CHAT_TOOL_PARALEL", 4)))
+    aksi_per = [[] for _ in panggilan]
+
+    def satu(i):
+        nama, args = panggilan[i]
+        return _run_tool_call(nama, args, aksi_per[i])
+
+    with ThreadPoolExecutor(max_workers=min(maks, len(panggilan)), thread_name_prefix="chat-tool") as ex:
+        masa_depan = [ex.submit(contextvars.copy_context().run, satu, i) for i in range(len(panggilan))]
+        hasil = []
+        for f in masa_depan:
+            try:
+                hasil.append(f.result())
+            except Exception as e:  # satu tool rusak tidak boleh menjatuhkan tool lain dlm putaran yg sama
+                hasil.append({"error": f"Fungsi gagal: {e}"})
+    for a in aksi_per:
+        actions.extend(a)
+    return hasil
+
 
 def _call_openai_compatible(provider: str, api_url: str, api_key: str, model: str, messages: List, context: Optional[dict]) -> tuple:
     """Chat Completions-compatible provider tanpa pencarian web (Groq, Grok/xAI, DeepSeek).
@@ -2081,12 +2117,14 @@ def _call_openai_compatible(provider: str, api_url: str, api_key: str, model: st
             raise _BatasPertanyaan(f"{provider}: tetap memanggil fungsi setelah batas pertanyaan tercapai")
 
         chat_messages.append(message)
+        panggilan = []
         for tc in tool_calls:
             try:
                 args = json.loads(tc["function"].get("arguments") or "{}")
             except json.JSONDecodeError:
                 args = {}
-            result = _run_tool_call(tc["function"]["name"], args, actions)
+            panggilan.append((tc["function"]["name"], args))
+        for tc, result in zip(tool_calls, _jalankan_tool_berurutan_atau_paralel(panggilan, actions)):
             chat_messages.append({
                 "role": "tool",
                 "tool_call_id": tc["id"],
@@ -2558,14 +2596,15 @@ def _call_claude(api_key: str, model: str, messages: List, context: Optional[dic
             raise _BatasPertanyaan("Claude: tetap memanggil fungsi setelah batas pertanyaan tercapai")
 
         claude_messages.append({"role": "assistant", "content": _konten_asisten(response.content)})
+        hasil_tool = _jalankan_tool_berurutan_atau_paralel(
+            [(_atr(tb, "name"), _atr(tb, "input") or {}) for tb in tool_use_blocks], actions)
         tool_results = [
             {
                 "type": "tool_result",
                 "tool_use_id": _atr(tb, "id"),
-                "content": json.dumps(jsonable_encoder(_run_tool_call(_atr(tb, "name"), _atr(tb, "input") or {}, actions)),
-                                      ensure_ascii=False),
+                "content": json.dumps(jsonable_encoder(h), ensure_ascii=False),
             }
-            for tb in tool_use_blocks
+            for tb, h in zip(tool_use_blocks, hasil_tool)
         ]
         claude_messages.append({"role": "user", "content": tool_results})
 

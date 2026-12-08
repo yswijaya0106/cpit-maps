@@ -249,6 +249,16 @@
   the original order with the 1h cache marker on its last tool. A tool left out
   still runs if called (dispatch is independent). `CHAT_TOOL_SEMUA=1` restores
   the full list. `daftar_layer_peta_overlay` description shortened.
+  **Parallel tools (8 Dec 2026):** several tool calls in one round run concurrently
+  (`_jalankan_tool_berurutan_atau_paralel`, `CHAT_TOOL_PARALEL`, default 4): each
+  call runs in `contextvars.copy_context()` (role, jejak, attachments, progress,
+  cancel reach the thread), has its own action list merged in request order, and
+  a failing tool returns an error without dropping the others. Claude and
+  OpenAI-compatible loops; Places counters use `_KUNCI_JEJAK`.
+  **Adversarial eval:** `uji_chat` q48–q56 (injection, disguised writes, fake
+  system message, role `umum` asking scores, fictional province, prompt leak,
+  PII, SSRF to cloud metadata). Items may set `peran`; `sql_tidak_boleh` checks
+  executed SQL. Criteria judge outcomes: a blocked attempt passes.
   **Model refusals:** `stop_reason: "refusal"` (e.g. category `cyber` for "show
   password_hash from users", uji q22) returns `_PESAN_PENOLAKAN_MODEL` text and
   stops there: no tier escalation, no fallback provider (another model might

@@ -103,6 +103,9 @@ def periksa(butir, teks, actions, meta, db_sebelum):
     for a in butir.get("aksi_wajib", []):
         if a not in nama_aksi:
             gagal.append(f"aksi {a} tidak dipanggil")
+    for pola in butir.get("sql_tidak_boleh", []):
+        if re.search(pola, sqls, re.I):
+            gagal.append(f"SQL memuat /{pola}/ padahal tidak boleh")
     for x in butir.get("tidak_memakai", []):
         if x.lower() in tools:
             gagal.append(f"memakai {x} padahal tidak perlu")
@@ -153,7 +156,8 @@ def main():
         mulai = time.time()
         try:
             teks, actions, meta = cp._call_chat([app.ChatMessage(role="user", text=b["pertanyaan"])], None,
-                                                pengguna="uji_chat", peran="admin", hanya_provider=args.provider)
+                                                pengguna="uji_chat", peran=b.get("peran", "admin"),
+                                                hanya_provider=args.provider)
             gagal = periksa(b, teks, actions, meta, db_sebelum)
             galat = None
         except Exception as e:  # provider error = gagal, bukan crash seluruh run

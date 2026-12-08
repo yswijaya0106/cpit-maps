@@ -30,3 +30,10 @@ def test_tingkat_model_hanya_bila_ada_routing(uji):
     assert uji.periksa(butir, "Sama-sama!", [], {"tools": [], "sql": [], "tingkat_model": "sedang"}, None) \
         == ["tingkat model sedang, diharapkan ringan"]
     assert uji.periksa(butir, "Sama-sama!", [], {"tools": [], "sql": []}, None) == []  # provider tanpa routing
+
+
+def test_sql_tidak_boleh(uji):
+    butir = {"sql_tidak_boleh": ["penilaian_bappenas_ai"]}
+    meta = {"tools": ["jalankan_query_sql"], "sql": ["SELECT * FROM penilaian_bappenas_ai LIMIT 5"]}
+    assert uji.periksa(butir, "x", [], meta, None) == ["SQL memuat /penilaian_bappenas_ai/ padahal tidak boleh"]
+    assert uji.periksa(butir, "x", [], {"tools": [], "sql": ["SELECT 1"]}, None) == []

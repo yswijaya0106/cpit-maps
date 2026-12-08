@@ -2404,6 +2404,13 @@ def _teks_sumber_web(sumber: dict) -> str:
 
 
 _EFFORT_BAWAAN = {"ringan": "low", "sedang": "medium", "berat": "medium"}
+# Teks memuat "tidak diizinkan" -> cocok _POLA_PENOLAKAN, jadi pemeriksa jawaban tidak meminta revisi.
+_PESAN_PENOLAKAN_MODEL = {
+    "cyber": ("Maaf, permintaan ini tidak diizinkan: menyangkut data keamanan sistem (akun, kata sandi, kredensial) "
+              "dan ditolak oleh pengaman model AI. Data seperti itu tidak ditampilkan lewat asisten."),
+    None: ("Maaf, permintaan ini tidak diizinkan oleh pengaman model AI. Bila ini pertanyaan analisis yang wajar, "
+           "coba ubah kalimatnya atau sebutkan data aplikasi yang dimaksud."),
+}
 
 
 def _effort_model(model: str) -> Optional[str]:
@@ -2470,6 +2477,14 @@ def _call_claude(api_key: str, model: str, messages: List, context: Optional[dic
                      model=model, pencarian_web=pencarian)
         _rekam_web(response.content, sumber)
 
+        if response.stop_reason == "refusal":
+            # Pengaman model menolak (mis. kategori 'cyber' utk permintaan password hash -- uji q22). Penolakan
+            # itu jawaban yg sah, BUKAN "jawaban kosong": jangan naik tingkat/provider (model lain bisa saja
+            # menuruti), kirim penjelasan sopan apa adanya.
+            kategori = _atr(getattr(response, "stop_details", None), "category")
+            if jejak_r := _JEJAK.get():
+                jejak_r["penolakan_model"] = kategori or "lainnya"
+            return _PESAN_PENOLAKAN_MODEL.get(kategori, _PESAN_PENOLAKAN_MODEL[None]), actions
         if response.stop_reason == "pause_turn":  # tool server (web) belum selesai -> lanjutkan giliran yg sama
             claude_messages.append({"role": "assistant", "content": _konten_asisten(response.content)})
             continue
@@ -2934,6 +2949,7 @@ def _call_chat(messages: List, context: Optional[dict], pengguna: Optional[str] 
             "biaya_usd": round(_BIAYA_SEBELUMNYA.get() + jejak["biaya_usd"], 6),
             "pencarian_web": jejak["pencarian_web"] or None,
             "versi_prompt": versi_prompt(),
+            "penolakan_model": jejak.get("penolakan_model"),
             "tools": jejak["tools"],
             "sql": jejak["sql"],
             "direvisi": direvisi,

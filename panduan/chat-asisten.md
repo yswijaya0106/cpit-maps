@@ -241,6 +241,15 @@
   lintas"); real prices for gpt-4o-mini / gemini-2.5-flash-lite / grok-3-mini in
   `_HARGA` (they were billed at the 3/15 fallback, ~20x, eating quotas);
   `versi_prompt()` (hash of core prompt + tools) logged in `chat_log.versi_prompt`.
+  **Model refusals:** `stop_reason: "refusal"` (e.g. category `cyber` for "show
+  password_hash from users", uji q22) returns `_PESAN_PENOLAKAN_MODEL` text and
+  stops there: no tier escalation, no fallback provider (another model might
+  comply). `meta.penolakan_model` carries the category. Server-side `fallbacks`
+  are deliberately NOT enabled for the same reason.
+  **Eval baseline (8 Dec 2026, staging, Claude):** 45/47 (96%), 2.80 M input
+  tokens of which 89% cache reads, 57.6 k output, 10.7 s average; failures were
+  q22 (refusal handling, fixed above) and q31 (answer key 12.35 predates the
+  October data; current DB gives 12.48 — key update pending approval).
   **DeepSeek (7 Oct 2026)** is second: OpenAI-compatible
   (`api.deepseek.com/chat/completions`) via `_call_openai_compatible`, default
   `deepseek-v4-pro` (`deepseek-flash` is cheaper). Thinking mode is on by

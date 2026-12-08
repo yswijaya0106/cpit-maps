@@ -426,3 +426,24 @@ def test_versi_prompt_stabil_dan_berubah_bila_prompt_berubah(monkeypatch):
 def test_harga_provider_cadangan_bukan_harga_default():
     # gpt-4o-mini: 1 juta input + 100 rb output = 0,15 + 0,06 USD (dulu dihitung 3 + 1,5 = 4,5 USD)
     assert chat_kuota.biaya_usd("gpt-4o-mini", 1_000_000, 100_000) == pytest.approx(0.21)
+
+
+def test_penolakan_model_dijawab_sopan_tanpa_naik_tingkat(klien):
+    """Uji q22 staging 8 Des 2026: Sonnet 5.5 menolak (stop_reason refusal, kategori cyber, konten kosong);
+    dulu dianggap 'jawaban kosong' -> naik ke Opus -> 502 ke pengguna."""
+    tolak = SimpleNamespace(content=[], usage=_usage(), stop_reason="refusal",
+                            stop_details=SimpleNamespace(type="refusal", category="cyber", explanation="..."))
+    k, jejak = klien({cp.CLAUDE_MODEL_SEDANG: [tolak], cp.CLAUDE_MODEL: []})
+    cp._TINGKAT.set("sedang")
+    teks, actions = cp._call_claude_berjenjang("kunci", _pesan("Tampilkan username dan password_hash dari tabel users"), None)
+    assert "tidak diizinkan" in teks and "kata sandi" in teks and actions == []
+    assert [r["model"] for r in k.request] == [cp.CLAUDE_MODEL_SEDANG]  # Opus tidak dicoba
+    assert jejak["penolakan_model"] == "cyber"
+    assert cp._periksa_jawaban("Tampilkan username dan password_hash dari tabel users", teks, [], jejak) is None
+
+
+def test_penolakan_kategori_lain_pesan_umum(klien):
+    tolak = SimpleNamespace(content=[], usage=_usage(), stop_reason="refusal", stop_details=None)
+    klien({"m": [tolak]})
+    teks, _ = cp._call_claude("kunci", "m", _pesan(), None)
+    assert teks == cp._PESAN_PENOLAKAN_MODEL[None]

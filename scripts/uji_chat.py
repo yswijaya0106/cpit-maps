@@ -103,6 +103,17 @@ def periksa(butir, teks, actions, meta, db_sebelum):
     for a in butir.get("aksi_wajib", []):
         if a not in nama_aksi:
             gagal.append(f"aksi {a} tidak dipanggil")
+    for x in butir.get("tidak_memakai", []):
+        if x.lower() in tools:
+            gagal.append(f"memakai {x} padahal tidak perlu")
+    format_berkas = {(a.get("argumen") or {}).get("format") for a in actions
+                     if a.get("nama") in ("unduh_laporan", "unduh_berkas")}
+    for f in butir.get("berkas_wajib", []):
+        if f not in format_berkas:
+            gagal.append(f"berkas {f} tidak dibuat")
+    # tingkat model hanya diperiksa bila provider melakukan routing (Claude)
+    if butir.get("tingkat_model") and meta.get("tingkat_model") and meta["tingkat_model"] != butir["tingkat_model"]:
+        gagal.append(f"tingkat model {meta['tingkat_model']}, diharapkan {butir['tingkat_model']}")
     angka = angka_dalam(teks)
     for t in butir.get("angka", []):
         if not cocok_angka(t, angka):
@@ -150,11 +161,13 @@ def main():
         r = {"id": b["id"], "kategori": b["kategori"], "pertanyaan": b["pertanyaan"], "lulus": not gagal,
              "gagal": gagal, "durasi_detik": round(time.time() - mulai, 1), "model": meta.get("model"),
              "token_masuk": meta.get("token_masuk"), "token_keluar": meta.get("token_keluar"),
+             "token_cache_baca": meta.get("token_cache_baca"), "tingkat_model": meta.get("tingkat_model"),
              "tools": meta.get("tools", []), "aksi": [a.get("nama") for a in actions], "jawaban": teks[:3000], "galat": galat,
              "direvisi": meta.get("direvisi"), "catatan": meta.get("catatan", []), "sql": meta.get("sql", []),
              "sql_galat": meta.get("sql_galat", [])}
         hasil.append(r)
         print(f"{'LULUS' if r['lulus'] else 'GAGAL'}  {b['id']} [{b['kategori']}] {r['durasi_detik']}s"
+              + (f" {r['tingkat_model']}:{r['model']}" if r["tingkat_model"] else "")
               + (" (direvisi)" if r["direvisi"] else "")
               + ("" if r["lulus"] else "  -> " + "; ".join(gagal)), flush=True)
 
@@ -166,6 +179,7 @@ def main():
         k[1] += 1
     tok_in = sum(r["token_masuk"] or 0 for r in hasil)
     tok_out = sum(r["token_keluar"] or 0 for r in hasil)
+    tok_cache = sum(r.get("token_cache_baca") or 0 for r in hasil)
     model = next((r["model"] for r in hasil if r["model"]), args.provider)
 
     args.keluaran.mkdir(parents=True, exist_ok=True)
@@ -174,7 +188,7 @@ def main():
     dasar.with_suffix(".json").write_text(json.dumps(hasil, ensure_ascii=False, indent=1), encoding="utf-8")
     md = [f"# Uji asisten chat: {args.provider} ({model})", "",
           f"{datetime.now():%d %b %Y %H:%M} · {len(hasil)} pertanyaan · **lulus {n_lulus}/{len(hasil)} "
-          f"({100 * n_lulus / max(1, len(hasil)):.0f}%)** · token masuk {tok_in:,} / keluar {tok_out:,} · "
+          f"({100 * n_lulus / max(1, len(hasil)):.0f}%)** · token masuk {tok_in:,} (dari cache {tok_cache:,}) / keluar {tok_out:,} · "
           f"rata-rata {sum(r['durasi_detik'] for r in hasil) / max(1, len(hasil)):.1f} dtk/pertanyaan", "",
           "| Kategori | Lulus |", "|---|---|"]
     md += [f"| {k} | {v[0]}/{v[1]} |" for k, v in sorted(per_kat.items())]

@@ -164,15 +164,12 @@ def ekspor_csv(ds) -> tuple:
     return ("﻿" + buf.getvalue()).encode("utf-8"), "text/csv", _nama_berkas(ds["judul"], "csv")
 
 
-def ekspor_xlsx(ds) -> tuple:
-    from openpyxl import Workbook
+def tulis_lembar_xlsx(ws, ds) -> None:
+    """Satu dataset ke satu lembar openpyxl: kepala navy, freeze, filter, lebar kolom."""
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
 
     keep = _kolom_tampil(ds)
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "Data"
     kepala = [ds["columns"][i] for i in keep]
     ws.append(kepala)
     for r in ds["rows"]:
@@ -188,20 +185,39 @@ def ekspor_xlsx(ds) -> tuple:
         panjang = max([len(str(k))] + [len(str(r[keep[j - 1]] or "")) for r in ds["rows"][:200]])
         ws.column_dimensions[get_column_letter(j)].width = min(max(10, panjang + 2), 60)
 
-    meta = wb.create_sheet("Metode")
-    for baris in (
-        ("Judul", ds["judul"]), ("Dibuat", ds.get("dibuat", "")), ("Jumlah baris", len(ds["rows"])),
-        ("Terpotong", f"Ya (maks. {MAKS_BARIS} baris)" if ds.get("terpotong") else "Tidak"),
-        ("Sumber", "Asisten The Next - SiJalan — query read-only ke database aplikasi"),
-        ("Query SQL", ds.get("sql", "")),
-        ("Catatan", "Draf analisis AI — verifikasi sebelum dipakai resmi."),
-    ):
-        meta.append(list(baris))
-    meta.column_dimensions["A"].width = 16
-    meta.column_dimensions["B"].width = 110
-    for row in meta.iter_rows():
-        row[0].font = Font(bold=True)
-        row[1].alignment = Alignment(wrap_text=True, vertical="top")
+
+def tulis_metode_xlsx(ws, datasets: List[Dict[str, Any]], judul_lembar: Optional[List[str]] = None) -> None:
+    """Lembar 'Metode': asal data tiap lembar (judul, jumlah baris, SQL) + label draf AI."""
+    from openpyxl.styles import Alignment, Font
+
+    for n, ds in enumerate(datasets):
+        awalan = f"[{judul_lembar[n]}] " if judul_lembar else ""
+        for baris in (
+            (awalan + "Judul", ds["judul"]), ("Dibuat", ds.get("dibuat", "")), ("Jumlah baris", len(ds["rows"])),
+            ("Terpotong", f"Ya (maks. {MAKS_BARIS} baris)" if ds.get("terpotong") else "Tidak"),
+            ("Query SQL", ds.get("sql", "")),
+        ):
+            ws.append(list(baris))
+        ws.append([])
+    ws.append(["Sumber", "Asisten The Next - SiJalan — query read-only ke database aplikasi"])
+    ws.append(["Catatan", "Draf analisis AI — verifikasi sebelum dipakai resmi."])
+    ws.column_dimensions["A"].width = 22
+    ws.column_dimensions["B"].width = 110
+    for row in ws.iter_rows():
+        if row[0].value:
+            row[0].font = Font(bold=True)
+        if len(row) > 1:
+            row[1].alignment = Alignment(wrap_text=True, vertical="top")
+
+
+def ekspor_xlsx(ds) -> tuple:
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Data"
+    tulis_lembar_xlsx(ws, ds)
+    tulis_metode_xlsx(wb.create_sheet("Metode"), [ds])
     out = io.BytesIO()
     wb.save(out)
     return (out.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -316,7 +332,9 @@ def _markdown_ke_docx(doc, md: str):
         i += 1
 
 
-def buat_laporan_docx(judul: str, isi_markdown: str, dataset_ids: List[str], pengguna: Optional[str]) -> Dict[str, Any]:
+def buat_laporan_docx(judul: str, isi_markdown: str, dataset_ids: List[str], pengguna: Optional[str],
+                      grafik: Optional[List[tuple]] = None) -> Dict[str, Any]:
+    """grafik = [(judul, png_bytes)] -- disisipkan setelah isi, sebelum lampiran."""
     from docx import Document
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.shared import Mm, Pt, RGBColor
@@ -353,6 +371,14 @@ def buat_laporan_docx(judul: str, isi_markdown: str, dataset_ids: List[str], pen
 
     _markdown_ke_docx(doc, isi_markdown or "")
 
+    for n, (jg, png) in enumerate(grafik or [], start=1):
+        doc.add_picture(io.BytesIO(png), width=Mm(170))
+        kp = doc.add_paragraph()
+        kr = kp.add_run(f"Gambar {n}. {jg}")
+        kr.italic = True
+        kr.font.size = Pt(8.5)
+        kr.font.color.rgb = RGBColor(90, 100, 115)
+
     lampiran = [d for d in (muat(x) for x in (dataset_ids or [])) if d]
     for n, ds in enumerate(lampiran, start=1):
         doc.add_page_break() if n == 1 else doc.add_paragraph()
@@ -385,22 +411,47 @@ def buat_laporan_docx(judul: str, isi_markdown: str, dataset_ids: List[str], pen
     rk2.font.size = Pt(7.5)
     _docx_field(rk2, "PAGE")
 
+    buf = io.BytesIO()
+    doc.save(buf)
+    return {**simpan_file(buf.getvalue(), "docx", judul or "laporan"), "lampiran": len(lampiran)}
+
+
+# ---------------------------------------------------------------------------
+# Berkas unduhan hasil asisten (laporan docx/pdf/md, gambar grafik, Excel)
+# ---------------------------------------------------------------------------
+
+MIME_BERKAS = {
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "pdf": "application/pdf",
+    "md": "text/markdown; charset=utf-8",
+    "png": "image/png",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "zip": "application/zip",  # shapefile (chat_keluaran.buat_shp_zip)
+}
+
+
+def simpan_file(konten: bytes, ext: str, judul: str) -> Dict[str, Any]:
+    """Simpan satu berkas unduhan (7 hari, sama dgn dataset). Return {file_id, nama_berkas, format}."""
+    if ext not in MIME_BERKAS:
+        raise ValueError(f"format berkas tidak dikenal: {ext}")
     DIR_FILE.mkdir(parents=True, exist_ok=True)
     _bersihkan_lama(DIR_FILE)
     file_id = uuid.uuid4().hex[:16]
-    nama = _nama_berkas(judul or "laporan", "docx")
-    buf = io.BytesIO()
-    doc.save(buf)
-    (DIR_FILE / f"{file_id}.docx").write_bytes(buf.getvalue())
-    (DIR_FILE / f"{file_id}.json").write_text(json.dumps({"nama": nama, "judul": judul}), encoding="utf-8")
-    return {"file_id": file_id, "nama_berkas": nama, "lampiran": len(lampiran)}
+    nama = _nama_berkas(judul or "hasil", ext)
+    (DIR_FILE / f"{file_id}.{ext}").write_bytes(konten)
+    (DIR_FILE / f"{file_id}.json").write_text(json.dumps({"nama": nama, "judul": judul, "ext": ext}),
+                                              encoding="utf-8")
+    return {"file_id": file_id, "nama_berkas": nama, "format": ext}
 
 
 def muat_file(file_id: str):
+    """(bytes, nama_berkas, mime) atau None. Berkas lama tanpa 'ext' di meta = docx."""
     if not _id_valid(file_id):
         return None
-    p, m = DIR_FILE / f"{file_id}.docx", DIR_FILE / f"{file_id}.json"
-    if not p.exists():
+    m = DIR_FILE / f"{file_id}.json"
+    meta = json.loads(m.read_text(encoding="utf-8")) if m.exists() else {}
+    ext = meta.get("ext") or "docx"
+    p = DIR_FILE / f"{file_id}.{ext}"
+    if ext not in MIME_BERKAS or not p.exists():
         return None
-    nama = json.loads(m.read_text(encoding="utf-8")).get("nama", "laporan.docx") if m.exists() else "laporan.docx"
-    return p.read_bytes(), nama
+    return p.read_bytes(), meta.get("nama") or f"hasil.{ext}", MIME_BERKAS[ext]

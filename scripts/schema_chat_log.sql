@@ -37,3 +37,19 @@ ALTER TABLE chat_log ADD COLUMN IF NOT EXISTS nilai           SMALLINT; -- umpan
 ALTER TABLE chat_log ADD COLUMN IF NOT EXISTS komentar        TEXT;     -- alasan 👎 (opsional)
 ALTER TABLE chat_log ADD COLUMN IF NOT EXISTS jawaban_dinilai TEXT;     -- jawaban yg dinilai 👎
 ALTER TABLE chat_log ADD COLUMN IF NOT EXISTS dipelajari_pada TIMESTAMPTZ; -- sudah diolah belajar_catatan_chat.py
+
+-- Routing model & rincian cache (standar pengembangan AI v1.21 §4.2/§4.3, Des 2026):
+-- token_masuk tetap total input (termasuk cache); dua kolom ini rinciannya.
+ALTER TABLE chat_log ADD COLUMN IF NOT EXISTS tingkat_model     TEXT;    -- ringan/sedang/berat (Claude), NULL = tanpa routing
+ALTER TABLE chat_log ADD COLUMN IF NOT EXISTS token_cache_baca  INTEGER; -- token input dibaca dari cache (~0,1x harga)
+ALTER TABLE chat_log ADD COLUMN IF NOT EXISTS token_cache_tulis INTEGER; -- token input ditulis ke cache (~1,25x harga)
+
+-- Kuota multi-pengguna (chat_kuota.py, Des 2026): biaya perkiraan per pertanyaan
+-- (dasar kuota harian) & jumlah pencarian web. Indeks utk cek kuota per pengguna.
+ALTER TABLE chat_log ADD COLUMN IF NOT EXISTS biaya_usd     NUMERIC(10, 5); -- perkiraan, bukan tagihan resmi
+ALTER TABLE chat_log ADD COLUMN IF NOT EXISTS pencarian_web INTEGER;
+CREATE INDEX IF NOT EXISTS idx_chat_log_pengguna_waktu ON chat_log (pengguna, waktu);
+
+-- Versi prompt inti + definisi tool (chat_providers.versi_prompt, standar AI A3/A7) utk membandingkan
+-- mutu/biaya antar versi prompt.
+ALTER TABLE chat_log ADD COLUMN IF NOT EXISTS versi_prompt TEXT;

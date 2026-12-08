@@ -254,7 +254,8 @@ function chatExportLinks(id, berlokasi) {
   const base = `/api/chat/dataset/${encodeURIComponent(id)}/export?format=`;
   return `<a class="chat-dl" href="${base}xlsx"><i class="bi bi-file-earmark-excel"></i> Excel</a>
     <a class="chat-dl" href="${base}csv"><i class="bi bi-filetype-csv"></i> CSV</a>
-    ${berlokasi ? `<a class="chat-dl" href="${base}geojson"><i class="bi bi-geo-alt"></i> GeoJSON</a>` : ""}`;
+    ${berlokasi ? `<a class="chat-dl" href="${base}geojson"><i class="bi bi-geo-alt"></i> GeoJSON</a>
+      <a class="chat-dl" href="${base}shp"><i class="bi bi-file-earmark-zip"></i> SHP</a>` : ""}`;
 }
 
 /* ---------- Kartu hasil di dalam pesan ---------- */
@@ -285,6 +286,21 @@ function chatCardHtml(action, msgIdx, actIdx) {
       <button type="button" class="chat-dl" data-act="toggle"><i class="bi bi-eye-slash"></i> <span>Sembunyikan</span></button>
     </div>`;
   }
+  if (action.nama === "tampilkan_tempat") {
+    // Hasil Google Places (places_google.py): hanya tampil -- tanpa unduhan (ketentuan Google), atribusi wajib.
+    const baris = (a.tempat || []).map((t) => `<div class="chat-rute-item"><span><strong>${escapeHtml(t.nama)}</strong>`
+      + `${t.jarak_km != null ? ` — ${chatFmt(t.jarak_km)} km` : ""}<br><small>${escapeHtml(t.alamat || "")}</small></span>`
+      + (t.url_google_maps ? `<a class="chat-dl" href="${escapeHtml(t.url_google_maps)}" target="_blank" rel="noopener"><i class="bi bi-google"></i> Buka</a>` : "")
+      + `</div>`).join("");
+    return `<div class="chat-card" data-card="peta" data-key="${key}" data-id="tempat-${escapeHtml(a.id || "")}">
+      <div class="chat-card-head"><i class="bi bi-geo-alt"></i> <span>${escapeHtml(a.judul || "Tempat")} — ${(a.tempat || []).length} tempat</span></div>
+      <div class="chat-card-body">${baris}</div>
+      <div class="chat-card-foot">
+        <button type="button" class="chat-dl" data-act="zoom"><i class="bi bi-zoom-in"></i> Zoom</button>
+        <button type="button" class="chat-dl" data-act="toggle"><i class="bi bi-eye-slash"></i> <span>Sembunyikan</span></button>
+        <span class="chat-atribusi-google">${escapeHtml(a.atribusi || "Google Maps")}</span></div>
+    </div>`;
+  }
   if (action.nama === "tampilkan_rute_jalan") {
     const asal = a.asal || {};
     const baris = (a.tujuan || []).map((t) => {
@@ -304,10 +320,23 @@ function chatCardHtml(action, msgIdx, actIdx) {
         <button type="button" class="chat-dl" data-act="toggle"><i class="bi bi-eye-slash"></i> <span>Sembunyikan</span></button></div>
     </div>`;
   }
-  if (action.nama === "unduh_laporan") {
-    return `<div class="chat-card chat-card-inline">
-      <i class="bi bi-file-earmark-word"></i> <span><strong>${escapeHtml(a.nama_berkas || "Laporan.docx")}</strong>${a.lampiran ? ` · ${a.lampiran} lampiran tabel` : ""}</span>
-      <a class="chat-dl chat-dl-primary" href="/api/chat/file/${encodeURIComponent(a.file_id)}"><i class="bi bi-download"></i> Unduh Word</a>
+  if (action.nama === "unduh_laporan" || action.nama === "unduh_berkas") {
+    // Berkas buatan asisten (chat_keluaran.py): laporan docx/pdf/md, gambar grafik png, Excel multi-lembar.
+    const fmt = a.format || "docx";
+    const jenis = { docx: ["bi-file-earmark-word", "Word"], pdf: ["bi-file-earmark-pdf", "PDF"],
+      md: ["bi-markdown", "Markdown"], png: ["bi-file-earmark-image", "PNG"],
+      xlsx: ["bi-file-earmark-excel", "Excel"], zip: ["bi-file-earmark-zip", "SHP (zip)"] }[fmt] || ["bi-file-earmark", fmt.toUpperCase()];
+    const url = `/api/chat/file/${encodeURIComponent(a.file_id)}`;
+    const ket = [a.layer ? `${a.layer} layer` : "", a.lembar ? `${a.lembar} lembar` : "", a.lampiran ? `${a.lampiran} lampiran tabel` : "",
+      a.grafik ? `${a.grafik} grafik` : ""].filter(Boolean).join(" · ");
+    const pratinjau = fmt === "png"
+      ? `<div class="chat-card-body"><img src="${url}?inline=1" alt="${escapeHtml(a.judul || "Grafik")}" style="max-width:100%;height:auto;display:block" loading="lazy"></div>`
+      : "";
+    const buka = fmt === "pdf" ? `<a class="chat-dl" href="${url}?inline=1" target="_blank" rel="noopener"><i class="bi bi-eye"></i> Buka</a>` : "";
+    return `<div class="chat-card${pratinjau ? "" : " chat-card-inline"}">
+      ${pratinjau ? `<div class="chat-card-head"><i class="bi ${jenis[0]}"></i> <span>${escapeHtml(a.judul || a.nama_berkas || "Grafik")}</span></div>${pratinjau}<div class="chat-card-foot">` : `<i class="bi ${jenis[0]}"></i> <span><strong>${escapeHtml(a.nama_berkas || "berkas")}</strong>${ket ? ` · ${ket}` : ""}</span>`}
+      ${buka}<a class="chat-dl chat-dl-primary" href="${url}"><i class="bi bi-download"></i> Unduh ${jenis[1]}</a>
+      ${pratinjau ? "</div>" : ""}
     </div>`;
   }
   return "";
@@ -476,6 +505,45 @@ async function chatTampilkanDiPeta(a) {
   chatLayerBerubah();
 }
 
+// Hasil cari_tempat (Google Places) sbg layer chat biasa: kartu "peta" yg sama (zoom/sembunyikan, legenda).
+function chatTampilkanTempat(a) {
+  if (!state.map || !a.id || !(a.tempat || []).length) return;
+  state.chatLayers = state.chatLayers || {};
+  Object.values(state.chatLayers).forEach((l) => l.data.setMap(null));
+  const warna = CHAT_LAYER_PALET[1];
+  const data = new google.maps.Data({ map: state.map });
+  data.addGeoJson({ type: "FeatureCollection", features: a.tempat.map((t) => ({
+    type: "Feature", geometry: { type: "Point", coordinates: [t.lon, t.lat] },
+    properties: { nama: t.nama, alamat: t.alamat, jarak_km: t.jarak_km, url: t.url_google_maps } })) });
+  const banyak = a.tempat.length > 25;
+  data.setStyle((f) => ({
+    icon: { path: google.maps.SymbolPath.CIRCLE, scale: 6, fillColor: warna, fillOpacity: 0.95, strokeColor: "#fff",
+      strokeWeight: 1.5, labelOrigin: new google.maps.Point(0, -2.8) },
+    label: banyak ? null : chatLabelTitik(f.getProperty("nama")), zIndex: 60,
+  }));
+  const info = new google.maps.InfoWindow();
+  data.addListener("click", (e) => {
+    const f = e.feature;
+    const jarak = f.getProperty("jarak_km") != null ? `<div>${chatFmt(f.getProperty("jarak_km"))} km dari titik pusat</div>` : "";
+    const url = f.getProperty("url");
+    info.setContent(`<div class="chat-map-info"><strong>${escapeHtml(f.getProperty("nama"))}</strong>`
+      + `<div>${escapeHtml(f.getProperty("alamat") || "")}</div>${jarak}`
+      + (url ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">Buka di Google Maps</a>` : "") + `</div>`);
+    info.setPosition(e.latLng);
+    info.open(state.map);
+  });
+  const bounds = new google.maps.LatLngBounds();
+  a.tempat.forEach((t) => bounds.extend({ lat: t.lat, lng: t.lon }));
+  if (a.pusat) bounds.extend({ lat: a.pusat.lat, lng: a.pusat.lon });
+  if (!bounds.isEmpty()) state.map.fitBounds(bounds, 60);
+  state.chatLayers[`tempat-${a.id}`] = {
+    data, bounds, judul: `${a.judul || "Tempat"} (Google Maps)`, kolomWarna: null, kolomLabel: "nama",
+    warnaKat: {}, warna, jenis: "titik", jumlah: a.tempat.length,
+  };
+  renderChatMessages();
+  chatLayerBerubah();
+}
+
 // Ikon titik hasil chat = ikon jenis yg sama dgn layer overlay (pesawat utk bandara, jangkar utk pelabuhan, ...;
 // POINT_GLYPH_RULES di maps-overlay.js), ditebak dari nama/kolom fitur. Tak dikenali -> lingkaran biasa.
 function chatGlyphTeks(teks) {
@@ -606,7 +674,8 @@ function renderChatMessages() {
     return `<div class="chat-msg chat-msg-assistant"><div class="chat-md">${renderMarkdown(m.text)}</div>${cards}${chatDataListHtml(actions)}${contoh}${chatMetaHtml(m.meta, i)}</div>`;
   }).join("");
   if (state.chat.busy) {
-    listEl.innerHTML += `<div class="chat-msg chat-msg-assistant chat-msg-loading"><span class="chat-spinner"></span> Menganalisis data… analisis besar bisa perlu 1–2 menit.</div>`;
+    listEl.innerHTML += `<div class="chat-msg chat-msg-assistant chat-msg-loading">${chatProgresHtml()}</div>`;
+    chatPasangHentikan(listEl);
   }
   chatHydrateCards(listEl);
   listEl.querySelectorAll(".chat-example").forEach((b) => { b.onclick = () => sendChatMessage(b.textContent); });
@@ -725,6 +794,129 @@ function chatMuat() {
   } catch (e) { return null; }
 }
 
+/* ---------- Tugas latar (chat_tugas.py) ----------
+   Pertanyaan dikirim ke POST /api/chat/tugas (kembali seketika), lalu status
+   ditanyakan tiap ~1 dtk: langkah yg sedang berjalan tampil di balon "memuat",
+   tombol Hentikan membatalkan tugas. Id tugas disimpan per tab supaya jawaban
+   tetap diterima setelah halaman dimuat ulang. */
+const CHAT_TUGAS_KUNCI = "chatTugasAktif";
+
+async function chatGalatRespons(res) {
+  let detail = "";
+  try { detail = (await res.json()).detail || ""; } catch (_) { /* bukan JSON */ }
+  const err = new Error(detail || `HTTP ${res.status}`);
+  err.status = res.status;
+  err.dariServer = Boolean(detail);
+  return err;
+}
+
+function chatProgresHtml() {
+  const t = state.chat.tugas;
+  const langkah = (t?.langkah || []).slice(-6);
+  const detik = t?.detik ? ` · ${Math.round(t.detik)} dtk` : "";
+  const daftar = langkah.map((l, i) => {
+    const aktif = i === langkah.length - 1;
+    return `<li class="${aktif ? "aktif" : "selesai"}">${aktif ? '<span class="chat-spinner"></span>' : '<i class="bi bi-check2"></i>'} ${escapeHtml(l.teks)}</li>`;
+  }).join("");
+  const tombol = t?.id
+    ? `<button type="button" class="chat-dl chat-hentikan"${t.menghentikan ? " disabled" : ""}><i class="bi bi-stop-circle"></i> ${t.menghentikan ? "Menghentikan…" : "Hentikan"}</button>`
+    : "";
+  return `<div class="chat-progres-kepala">${langkah.length ? "" : '<span class="chat-spinner"></span> '}Menganalisis data${detik}… ${tombol}</div>`
+    + (daftar ? `<ul class="chat-progres">${daftar}</ul>` : "");
+}
+
+function chatPasangHentikan(root) {
+  const b = root.querySelector(".chat-hentikan");
+  if (!b) return;
+  b.onclick = async () => {
+    const t = state.chat.tugas;
+    if (!t?.id || t.menghentikan) return;
+    t.menghentikan = true;
+    chatRenderProgres();
+    try { await fetch(`/api/chat/tugas/${encodeURIComponent(t.id)}/batal`, { method: "POST" }); } catch (_) { /* polling tetap jalan */ }
+  };
+}
+
+// Perbarui balon "memuat" saja (render ulang penuh akan menghancurkan grafik di pesan lain).
+function chatRenderProgres() {
+  const el = document.querySelector("#chatMessages .chat-msg-loading");
+  if (!el) return;
+  el.innerHTML = chatProgresHtml();
+  chatPasangHentikan(el);
+  const list = document.getElementById("chatMessages");
+  if (list) list.scrollTop = list.scrollHeight;
+}
+
+async function chatTungguTugas(tugasId) {
+  state.chat.tugas = { id: tugasId, langkah: [], detik: 0 };
+  try { sessionStorage.setItem(CHAT_TUGAS_KUNCI, tugasId); } catch (_) { /* abaikan */ }
+  let sejak = 0;
+  let gagalJaringan = 0;
+  try {
+    for (;;) {
+      await new Promise((r) => setTimeout(r, sejak === 0 ? 600 : 1000));
+      let res;
+      try {
+        res = await fetch(`/api/chat/tugas/${encodeURIComponent(tugasId)}?sejak=${sejak}`);
+      } catch (e) {
+        if (++gagalJaringan > 15) throw new Error("Koneksi terputus saat menunggu jawaban.");
+        continue;
+      }
+      if (!res.ok) throw await chatGalatRespons(res);
+      gagalJaringan = 0;
+      const st = await res.json();
+      state.chat.tugas.langkah.push(...(st.langkah || []));
+      state.chat.tugas.detik = st.detik;
+      sejak = st.jumlah_langkah;
+      chatRenderProgres();
+      if (st.status === "selesai") return st.hasil;
+      if (st.status !== "berjalan") {
+        const err = new Error(st.galat?.detail || "Gagal menyusun jawaban");
+        err.status = st.galat?.kode;
+        err.dariServer = Boolean(st.galat?.detail);
+        throw err;
+      }
+    }
+  } finally {
+    state.chat.tugas = null;
+    try { sessionStorage.removeItem(CHAT_TUGAS_KUNCI); } catch (_) { /* abaikan */ }
+  }
+}
+
+function chatTerimaJawaban(data) {
+  state.chat.messages.push({ role: "assistant", text: data.reply, actions: data.actions || [], meta: data.meta, memori: data.memori || "" });
+  (data.actions || []).forEach(runChatAction);
+}
+
+function chatTampilkanGalat(err) {
+  console.error(err);
+  const detail = String(err.message || "");
+  let text;
+  if (err.status === 499) text = "Dihentikan. Kirim pertanyaan baru kapan saja.";
+  else if (detail.startsWith("Semua provider LLM gagal")) text = `Maaf, asisten sedang tidak tersedia. ${detail}`;
+  else if (err.dariServer) text = detail; // kuota habis, batas per pertanyaan, server dimulai ulang, ...
+  else text = "Maaf, terjadi kesalahan saat menghubungi asisten. Coba lagi.";
+  state.chat.messages.push({ role: "assistant", lokal: true, text });
+}
+
+// Dipanggil saat panel dibuka setelah reload: tugas yg masih berjalan di server tetap ditunggu.
+async function chatLanjutkanTugas() {
+  let tugasId = null;
+  try { tugasId = sessionStorage.getItem(CHAT_TUGAS_KUNCI); } catch (_) { /* abaikan */ }
+  if (!tugasId || state.chat.busy) return;
+  state.chat.busy = true;
+  renderChatMessages();
+  try {
+    chatTerimaJawaban(await chatTungguTugas(tugasId));
+  } catch (err) {
+    if (err.status !== 404) chatTampilkanGalat(err);
+  } finally {
+    state.chat.busy = false;
+    renderChatMessages();
+    chatSimpan();
+  }
+}
+
 async function sendChatMessage(text) {
   if (!text.trim() || state.chat.busy) return;
 
@@ -735,30 +927,20 @@ async function sendChatMessage(text) {
     ...(baru.length ? { lampiran: baru.map((l) => l.nama_file), lampiranId: baru.map((l) => l.file_id) } : {}) });
   state.chat.busy = true;
   renderChatMessages();
+  chatSimpan(); // pertanyaan tersimpan dulu: jawaban yg dilanjutkan setelah reload tetap punya pertanyaannya
 
   try {
-    const res = await fetch("/api/chat", {
+    const res = await fetch("/api/chat/tugas", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ messages: chatHistoryPayload(), context: buildChatContext() }),
     });
-    if (!res.ok) {
-      let detail = "";
-      try { detail = (await res.json()).detail || ""; } catch (_) { /* bukan JSON */ }
-      throw new Error(detail || `HTTP ${res.status}`);
-    }
-    const data = await res.json();
-    state.chat.messages.push({ role: "assistant", text: data.reply, actions: data.actions || [], meta: data.meta, memori: data.memori || "" });
-    (data.actions || []).forEach(runChatAction);
+    if (!res.ok) throw await chatGalatRespons(res);
+    const { tugas_id: tugasId } = await res.json();
+    const data = await chatTungguTugas(tugasId);
+    chatTerimaJawaban(data);
   } catch (err) {
-    console.error(err);
-    const detail = String(err.message || "");
-    state.chat.messages.push({
-      role: "assistant", lokal: true,
-      text: detail.startsWith("Semua provider LLM gagal")
-        ? `Maaf, asisten sedang tidak tersedia. ${detail}`
-        : "Maaf, terjadi kesalahan saat menghubungi asisten. Coba lagi.",
-    });
+    chatTampilkanGalat(err);
   } finally {
     state.chat.busy = false;
     renderChatMessages();
@@ -774,7 +956,7 @@ async function sendChatMessage(text) {
 /* Aksi yang dieksekusi di FRONTEND atas perintah model, lewat data.actions
    dari /api/chat. Key di sini HARUS sinkron dengan nama aksi yang dikirim
    backend (CLIENT_ACTION_TOOLS / tool hibrida di chat_providers.py). Aksi yg
-   hanya berupa kartu (tampilkan_tabel, buat_grafik, unduh_laporan,
+   hanya berupa kartu (tampilkan_tabel, buat_grafik, unduh_laporan, unduh_berkas,
    dataset_tersedia) dirender renderChatMessages, tanpa efek samping di sini. */
 const CHAT_CLIENT_ACTIONS = {
   tampilkan_usulan_di_peta: (args) => {
@@ -790,6 +972,7 @@ const CHAT_CLIENT_ACTIONS = {
   },
   tampilkan_di_peta: (args) => { chatTampilkanDiPeta(args || {}).catch((e) => console.error(e)); },
   tampilkan_rute_jalan: (args) => { chatTampilkanRuteJalan(args || {}).catch((e) => console.error(e)); },
+  tampilkan_tempat: (args) => chatTampilkanTempat(args || {}),
   // analisis_kabupaten (chat_providers.py): ruas usulan IJD kab/kota itu dipilih (multi-select) & peta di-zoom.
   tampilkan_usulan_kabupaten: (args) => { chatTampilkanUsulanKabupaten(args || {}).catch((e) => console.error(e)); },
   zoom_ke_bbox: (args) => {
@@ -817,7 +1000,7 @@ function runChatAction(action) {
 
 const CHAT_GREETING = "Halo! Saya bisa menganalisis **seluruh data** aplikasi ini — usulan IJD, BPS, pelabuhan, bandara, " +
   "kereta api, Basarnas, koridor, dan layer peta — lalu menyajikannya sebagai **tabel, grafik, peta**, dan " +
-  "**unduhan Excel/Word**. Anda juga bisa **melampirkan berkas** (📎: SHP, Excel/CSV, PDF) untuk saya baca dan " +
+  "**unduhan Excel/Word/PDF/Markdown & gambar grafik**. Anda juga bisa **melampirkan berkas** (📎: SHP, Excel/CSV, PDF) untuk saya baca dan " +
   "kaitkan dengan data aplikasi. Tanya bebas, atau coba contoh di bawah:";
 /* Contoh prompt DINAMIS: dulu 4 kalimat tetap. Sekarang (1) contoh kontekstual
    dari apa yg sedang dibuka user -- usulan yg dilihat, layer overlay aktif, rute
@@ -1023,6 +1206,7 @@ function bindChatPanel() {
   } else {
     resetChat({ pertahankanLampiran: true }); // lampiran yg diunggah sebelum reload tetap dipakai
   }
+  chatLanjutkanTugas();
 }
 
 /* ---------- Hint Asisten AI: tiap kali selesai login ----------

@@ -2,7 +2,6 @@ import asyncio
 import io
 import json
 import re
-import secrets
 import sys
 import time
 import zipfile
@@ -22,12 +21,11 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import geopandas as gpd
-import pandas as pd
 from pyproj import Geod
 import shapely.wkt
 from shapely.geometry import LineString, Point
@@ -50,9 +48,13 @@ import scrape_lalu_lintas_udara_bandara as lalu_lintas_udara_scraper  # noqa: E4
 from db import db_cursor  # noqa: E402
 import psycopg.errors  # noqa: E402  (LockNotAvailable di data_tables)
 from map_layer_labels import map_layer_label as _map_layer_label  # noqa: E402
+from shp_kolom import shp_nama_kolom_aman as _shp_nama_kolom_aman  # noqa: E402
 import auth  # noqa: E402
 import chat_providers  # noqa: E402
 import chat_dataset  # noqa: E402
+import chat_keluaran  # noqa: E402
+import chat_kuota  # noqa: E402
+import chat_tugas  # noqa: E402
 import chat_unggahan  # noqa: E402
 import cer_awp1  # noqa: E402
 import rantai_pasok  # noqa: E402
@@ -6804,7 +6806,9 @@ def _plain_openai_compatible(url: str, key: str, model: str, system: str, user: 
 
 
 def _plain_claude(key: str, system: str, user: str, max_tokens: int = 2048) -> str:
-    client = anthropic.Anthropic(api_key=key)
+    # Timeout sama dgn provider _plain_* lain (default SDK 600 dtk x 2 retry
+    # bisa menahan worker >10 menit saat API lambat).
+    client = anthropic.Anthropic(api_key=key, timeout=180.0)
     resp = client.messages.create(
         model=CLAUDE_MODEL, max_tokens=max_tokens, system=system,
         messages=[{"role": "user", "content": user}],
@@ -8345,7 +8349,6 @@ _MAP_LAYER_LOD_MIN_TITIK = 50_000
 
 def _map_layer_payload(provinsi: str, kabupaten: str, layer: str, lod: int = 2):
     """(etag, bytes_gzip) payload GeoJSON layer; dibangun dari PostGIS bila belum ada di cache disk."""
-    import gzip
     import hashlib
     if lod not in _MAP_LAYER_LOD_TOLERANSI:
         lod = 2
@@ -8481,23 +8484,6 @@ def maps_layer(request: Request, provinsi: str, layer: str, kabupaten: str = "",
     if "gzip" in request.headers.get("accept-encoding", "").lower():
         return Response(content=gz, media_type="application/json", headers={**kepala, "Content-Encoding": "gzip"})
     return Response(content=gzip.decompress(gz), media_type="application/json", headers=kepala)
-
-
-def _shp_nama_kolom_aman(nama_asli: list) -> dict:
-    """nama_asli -> nama field SHP (format DBF, maks 10 karakter, unik) -- dipakai
-    export SHP layer overlay (attrs JSONB sumbernya bebas panjang/karakter apapun,
-    berbeda dari export lain di app.py yg sudah tahu nama kolomnya sendiri)."""
-    terpakai, peta = set(), {}
-    for n in nama_asli:
-        dasar = (re.sub(r"[^A-Za-z0-9_]", "_", n)[:10] or "F").upper()
-        kandidat, i = dasar, 1
-        while kandidat in terpakai:
-            i += 1
-            akhiran = str(i)
-            kandidat = dasar[: 10 - len(akhiran)] + akhiran
-        terpakai.add(kandidat)
-        peta[n] = kandidat
-    return peta
 
 
 @app.get("/api/maps/layer/export/shp")
@@ -10617,8 +10603,11 @@ def _catat_chat_log(pengguna, peran, pertanyaan, meta=None, actions=None, galat=
             cur.execute(
                 "INSERT INTO chat_log (pengguna, peran, pertanyaan, provider, model, cadangan, gagal_sebelumnya, "
                 "durasi_detik, token_masuk, token_keluar, tools, sql_dijalankan, dataset_ids, galat, "
-                "catatan, direvisi, sql_galat) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                "catatan, direvisi, sql_galat, tingkat_model, token_cache_baca, token_cache_tulis, "
+                "biaya_usd, pencarian_web, versi_prompt) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+                "%s, %s, %s) "
+                "RETURNING id",
                 (
                     pengguna, peran, (pertanyaan or "")[:4000], meta.get("provider"), meta.get("model"),
                     meta.get("cadangan"), json.dumps(meta.get("gagal_sebelumnya") or []),
@@ -10628,6 +10617,8 @@ def _catat_chat_log(pengguna, peran, pertanyaan, meta=None, actions=None, galat=
                      if a.get("nama") == "dataset_tersedia" and (a.get("argumen") or {}).get("dataset_id")],
                     galat,
                     meta.get("catatan") or [], meta.get("direvisi"), meta.get("sql_galat") or [],
+                    meta.get("tingkat_model"), meta.get("token_cache_baca"), meta.get("token_cache_tulis"),
+                    meta.get("biaya_usd"), meta.get("pencarian_web"), meta.get("versi_prompt"),
                 ),
             )
             return cur.fetchone()["id"]
@@ -10642,20 +10633,88 @@ async def _bersihkan_chat_log_lama():
     try:
         with db_cursor() as cur:
             cur.execute("SELECT to_regclass('public.chat_log') AS t")
-            if cur.fetchone()["t"]:
+            ada = bool(cur.fetchone()["t"])
+        if ada:
+            # kolom baru (mis. biaya_usd utk cek kuota) sudah ada sebelum pertanyaan pertama. Transaksi
+            # SENDIRI yg singkat: ALTER TABLE memegang kunci eksklusif chat_log sampai commit -- jangan
+            # sampai ikut tertahan selama DELETE retensi di bawah (worker lain menunggu).
+            with db_cursor() as cur:
+                cur.execute(_CHAT_LOG_SCHEMA_PATH.read_text(encoding="utf-8"))
+            with db_cursor() as cur:
                 cur.execute("DELETE FROM chat_log WHERE waktu < now() - make_interval(days => %s)",
                             (_CHAT_LOG_RETENSI_HARI,))
     except Exception as e:
         print(f"  [chat] retensi chat_log dilewati: {e}")
 
 
-@app.post("/api/chat")
-def chat(payload: ChatRequest, request: Request):
+def _periksa_kuota_chat(pengguna, peran):
+    """Kuota harian (perkiraan USD) & pertanyaan per menit dari chat_log -- 429 bila
+    terlampaui (chat_kuota). Tanpa login (dev lokal) tidak dibatasi; DB bermasalah
+    -> chat tetap jalan (kuota bukan alasan mematikan asisten)."""
+    if not pengguna:
+        return
+    try:
+        with db_cursor() as cur:
+            cur.execute("SELECT to_regclass('public.chat_log') AS t")
+            if not cur.fetchone()["t"]:
+                return
+            pakai = chat_kuota.pemakaian(cur, pengguna)
+    except Exception as e:
+        print(f"  [chat] cek kuota dilewati: {e}")
+        return
+    chat_kuota.periksa(pakai, peran)
+
+
+@app.get("/api/chat/kuota")
+def chat_kuota_saya(request: Request):
+    """Pemakaian asisten hari ini vs batas peran pengguna yg login (utk ditampilkan UI)."""
+    ident = _resolve_identity(request) or {}
+    peran = getattr(request.state, "role", None)
+    pakai = {"biaya_hari_ini": 0.0, "per_menit": 0}
+    if ident.get("username"):
+        try:
+            with db_cursor() as cur:
+                pakai = chat_kuota.pemakaian(cur, ident["username"])
+        except Exception as e:
+            print(f"  [chat] baca kuota gagal: {e}")
+    return {"peran": peran, "biaya_hari_ini_usd": round(pakai["biaya_hari_ini"], 4),
+            "batas_harian_usd": chat_kuota.batas_harian_usd(peran) or None,
+            "batas_per_menit": chat_kuota.batas_per_menit(peran) or None,
+            "catatan": "perkiraan biaya dari daftar harga publik, bukan tagihan resmi"}
+
+
+@app.get("/api/chat/biaya")
+def chat_biaya(request: Request, hari: int = 30):
+    """Rekap biaya perkiraan asisten per hari x pengguna x model (admin saja), dari chat_log."""
+    _require_admin(request)
+    hari = max(1, min(int(hari), 180))
+    with db_cursor() as cur:
+        cur.execute(
+            "SELECT (waktu AT TIME ZONE 'Asia/Jakarta')::date AS tanggal, pengguna, peran, provider, model, "
+            "tingkat_model, COUNT(*) AS pertanyaan, COALESCE(SUM(biaya_usd), 0) AS biaya_usd, "
+            "COALESCE(SUM(token_masuk), 0) AS token_masuk, COALESCE(SUM(token_cache_baca), 0) AS token_cache_baca, "
+            "COALESCE(SUM(token_keluar), 0) AS token_keluar, COALESCE(SUM(pencarian_web), 0) AS pencarian_web, "
+            "COUNT(*) FILTER (WHERE galat IS NOT NULL) AS galat "
+            "FROM chat_log WHERE waktu >= now() - make_interval(days => %s) "
+            "GROUP BY 1, 2, 3, 4, 5, 6 ORDER BY 1 DESC, biaya_usd DESC",
+            (hari,),
+        )
+        baris = cur.fetchall()
+    total = sum(float(r["biaya_usd"] or 0) for r in baris)
+    masuk = sum(int(r["token_masuk"] or 0) for r in baris)
+    cache = sum(int(r["token_cache_baca"] or 0) for r in baris)
+    return {"hari": hari, "total_biaya_usd": round(total, 4),
+            "porsi_token_dari_cache": round(cache / masuk, 3) if masuk else None,
+            "catatan": "perkiraan dari daftar harga publik (chat_kuota.py), bukan tagihan resmi",
+            "baris": jsonable_encoder(baris)}
+
+
+def _siapkan_chat(payload: ChatRequest, request: Request) -> dict:
+    """Bagian permintaan chat yg butuh `request` (identitas, peran, lampiran) -- dijalankan
+    di thread permintaan, sebelum jawaban disusun (sinkron atau sbg tugas latar)."""
     if not payload.messages:
         raise HTTPException(400, "Tidak ada pesan")
     ident = _resolve_identity(request) or {}
-    peran = getattr(request.state, "role", None)
-    pertanyaan = next((m.text for m in reversed(payload.messages) if m.role == "user"), "")
     # Lampiran (chat_unggahan.py): frontend hanya mengirim id; deskripsi & hak akses
     # disusun di server dari registri, hanya utk lampiran milik pengguna ini.
     context = dict(payload.context or {})
@@ -10670,22 +10729,87 @@ def chat(payload: ChatRequest, request: Request):
             desk = []
         if desk:
             context["lampiran_pengguna"] = {"cara_pakai": chat_unggahan.CARA_PAKAI, "berkas": desk}
-    chat_providers.atur_lampiran(tabel_boleh, pdf_boleh)
+    return {"messages": payload.messages, "context": context or None, "pengguna": ident.get("username"),
+            "peran": getattr(request.state, "role", None), "tabel_boleh": tabel_boleh, "pdf_boleh": pdf_boleh,
+            "pertanyaan": next((m.text for m in reversed(payload.messages) if m.role == "user"), "")}
+
+
+def _jawab_chat(siap: dict) -> dict:
+    """Susun jawaban + catat chat_log. Aman dipanggil dari thread lain (tidak menyentuh
+    `request`); contextvar lampiran diatur di sini, di thread yg menjawab."""
+    pengguna, peran, pertanyaan = siap["pengguna"], siap["peran"], siap["pertanyaan"]
+    chat_providers.atur_lampiran(siap["tabel_boleh"], siap["pdf_boleh"])
     try:
-        reply, actions, meta = chat_providers._call_chat(payload.messages, context or None,
-                                                         ident.get("username"), peran)
+        reply, actions, meta = chat_providers._call_chat(siap["messages"], siap["context"], pengguna, peran)
     except HTTPException as e:
-        _catat_chat_log(ident.get("username"), peran, pertanyaan, galat=str(e.detail)[:4000])
+        # biaya percobaan yg gagal/dihentikan tetap dihitung kuota harian (chat_kuota.pemakaian)
+        _catat_chat_log(pengguna, peran, pertanyaan, meta={"biaya_usd": chat_providers.biaya_pertanyaan_gagal()},
+                        galat=str(e.detail)[:4000])
         raise
-    log_id = _catat_chat_log(ident.get("username"), peran, pertanyaan, meta, actions)
+    log_id = _catat_chat_log(pengguna, peran, pertanyaan, meta, actions)
     # Ke frontend cukup yg perlu ditampilkan; daftar tool/SQL lengkap ada di chat_log.
     tampil = {k: meta.get(k) for k in ("provider", "model", "cadangan", "gagal_sebelumnya",
-                                       "durasi_detik", "token_masuk", "token_keluar")}
+                                       "durasi_detik", "token_masuk", "token_keluar", "tingkat_model",
+                                       "token_cache_baca", "token_cache_tulis")}
     tampil["direvisi"] = bool(meta.get("direvisi"))  # Tahap 3: jawaban diperiksa & diperbaiki otomatis
     tampil["chat_log_id"] = log_id
     # Memori langkah (tool/SQL/cuplikan hasil): disimpan frontend di pesan & dikirim
     # balik di riwayat supaya pertanyaan lanjutan bisa meneruskan, bukan menebak.
     return {"reply": reply, "actions": actions, "meta": tampil, "memori": meta.get("memori") or ""}
+
+
+@app.post("/api/chat")
+def chat(payload: ChatRequest, request: Request):
+    """Versi sinkron (satu permintaan sampai jawaban jadi): dipakai scripts/uji_chat.py &
+    klien skrip. UI memakai POST /api/chat/tugas (tugas latar + langkah langsung)."""
+    siap = _siapkan_chat(payload, request)
+    _periksa_kuota_chat(siap["pengguna"], siap["peran"])
+    with chat_kuota.slot_serentak(siap["pengguna"] or "-"):
+        return _jawab_chat(siap)
+
+
+@app.post("/api/chat/tugas")
+def chat_tugas_mulai(payload: ChatRequest, request: Request):
+    """Mulai pertanyaan sbg tugas latar (chat_tugas.py): kembali seketika dgn tugas_id;
+    status & langkah dibaca lewat GET /api/chat/tugas/{id}. Kuota & slot serentak
+    diperiksa DI SINI supaya penolakan langsung terlihat."""
+    siap = _siapkan_chat(payload, request)
+    _periksa_kuota_chat(siap["pengguna"], siap["peran"])
+    kunci_slot = siap["pengguna"] or "-"
+    chat_kuota.ambil_slot(kunci_slot)
+    try:
+        tugas = chat_tugas.buat(siap["pengguna"], siap["pertanyaan"])
+    except Exception:
+        chat_kuota.lepas_slot(kunci_slot)
+        raise
+
+    def kerja(t):
+        chat_providers._PROGRES.set(t.langkah)
+        chat_providers._CEK_BATAL.set(t.dibatalkan)
+        t.langkah("Memahami pertanyaan")
+        try:
+            return jsonable_encoder(_jawab_chat(siap))
+        except chat_providers._Dibatalkan:  # mis. berhenti di luar loop provider
+            raise HTTPException(499, "Dihentikan oleh pengguna.")
+
+    chat_tugas.jalankan(tugas, kerja, saat_selesai=lambda: chat_kuota.lepas_slot(kunci_slot))
+    return {"tugas_id": tugas.id}
+
+
+@app.get("/api/chat/tugas/{tugas_id}")
+def chat_tugas_status(tugas_id: str, request: Request, sejak: int = 0):
+    """Status tugas (berjalan/selesai/galat/dibatalkan) + langkah baru sejak `sejak`;
+    hasil berisi jawaban lengkap saat selesai. Hanya pemilik tugas."""
+    status = chat_tugas.baca(tugas_id, (_resolve_identity(request) or {}).get("username"), sejak)
+    if not status:
+        raise HTTPException(404, "Tugas tidak ditemukan atau sudah kedaluwarsa")
+    return status
+
+
+@app.post("/api/chat/tugas/{tugas_id}/batal")
+def chat_tugas_batal(tugas_id: str, request: Request):
+    ok = chat_tugas.batalkan(tugas_id, (_resolve_identity(request) or {}).get("username"))
+    return {"dibatalkan": ok}
 
 
 @app.post("/api/chat/unggah")
@@ -10789,21 +10913,32 @@ def chat_dataset_geojson(dataset_id: str, kolom_geometri: str = "", kolom_lat: s
 @app.get("/api/chat/dataset/{dataset_id}/export")
 def chat_dataset_export(dataset_id: str, format: str = "xlsx"):
     ds = _chat_dataset_atau_404(dataset_id)
+    if format == "shp":
+        try:
+            konten = chat_keluaran.buat_shp_zip(ds["judul"], [(ds, ds["judul"])])
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        nama = chat_dataset._nama_berkas(ds["judul"], "zip")
+        return Response(konten, media_type="application/zip",
+                        headers={"Content-Disposition": f'attachment; filename="{nama}"'})
     fn = {"xlsx": chat_dataset.ekspor_xlsx, "csv": chat_dataset.ekspor_csv, "geojson": chat_dataset.ekspor_geojson}.get(format)
     if not fn:
-        raise HTTPException(400, "format harus xlsx, csv, atau geojson")
+        raise HTTPException(400, "format harus xlsx, csv, geojson, atau shp")
     konten, media, nama = fn(ds)
     return Response(konten, media_type=media, headers={"Content-Disposition": f'attachment; filename="{nama}"'})
 
 
 @app.get("/api/chat/file/{file_id}")
-def chat_file(file_id: str):
+def chat_file(file_id: str, inline: bool = False):
+    """Berkas buatan asisten (laporan docx/pdf/md, gambar grafik png, Excel). inline=1 utk
+    pratinjau gambar/PDF di browser; selain itu diunduh."""
     hasil = chat_dataset.muat_file(file_id)
     if not hasil:
-        raise HTTPException(404, "Berkas laporan tidak ditemukan atau sudah kedaluwarsa (disimpan 7 hari)")
-    konten, nama = hasil
-    return Response(konten, media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                    headers={"Content-Disposition": f'attachment; filename="{nama}"'})
+        raise HTTPException(404, "Berkas tidak ditemukan atau sudah kedaluwarsa (disimpan 7 hari)")
+    konten, nama, mime = hasil
+    cara = "inline" if inline and mime.split(";")[0] in ("image/png", "application/pdf") else "attachment"
+    return Response(konten, media_type=mime, headers={"Content-Disposition": f'{cara}; filename="{nama}"',
+                                                      "X-Content-Type-Options": "nosniff"})
 
 
 # --- Skor "Urgensitas Penanganan Pelabuhan" (Laut) -- DRAF Fase 1, dari

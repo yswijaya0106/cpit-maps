@@ -11,7 +11,7 @@ on top. UI and domain content are in Indonesian.
 python app.py
 ```
 
-Needs `.env` (copy `.env.example`) — see `CLAUDE.md`'s Run section for
+Needs `.env` (copy `.env.example`) — see `panduan/run-dan-auth.md` for
 required keys and what breaks without each.
 
 ## Where to look

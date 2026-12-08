@@ -7,7 +7,6 @@ di file xlsx sumber LHR.
 Dijalankan sekali (ad-hoc), bukan bagian dari pipeline import_*.py yang
 biasa direrun.
 """
-import sys
 from collections import defaultdict
 
 import openpyxl

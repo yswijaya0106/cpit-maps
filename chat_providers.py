@@ -16,6 +16,7 @@ import json
 import os
 import re
 import time
+import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import List, Optional
@@ -27,6 +28,9 @@ from fastapi.encoders import jsonable_encoder
 from pyproj import Geod
 
 import chat_dataset
+import chat_keluaran
+import chat_kuota
+import places_google
 from db import db_cursor  # aman diimpor top-level -- db.py tidak bergantung pada app.py/modul ini
 
 _GEOD = Geod(ellps="WGS84")
@@ -42,7 +46,16 @@ GROK_API_URL = "https://api.x.ai/v1/chat/completions"
 
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 
-CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-opus-5")
+# Routing model Claude per pertanyaan (standar pengembangan AI v1.21 §4.2 / A8):
+# tidak semua pertanyaan butuh model terbesar. CLAUDE_MODEL = tingkat "berat"
+# (juga dipakai _plain_claude di app.py), dua lainnya utk "sedang"/"ringan".
+# Model kecil gagal (loop tool habis, jawaban kosong, model tak tersedia) ->
+# otomatis naik tingkat sebelum pindah provider. CHAT_ROUTING_MODEL=0 ->
+# semua pertanyaan ke CLAUDE_MODEL seperti dulu.
+CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-opus-5-5")
+CLAUDE_MODEL_SEDANG = os.getenv("CLAUDE_MODEL_SEDANG", "claude-sonnet-5-5")
+CLAUDE_MODEL_RINGAN = os.getenv("CLAUDE_MODEL_RINGAN", "claude-haiku-5-5")
+CHAT_ROUTING_MODEL = os.getenv("CHAT_ROUTING_MODEL", "1").strip().lower() not in ("0", "false", "tidak", "off")
 
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite")
 
@@ -77,6 +90,9 @@ KHUSUS skor IJD/Prioritisasi Teknokratik (parameter A-E): skor ini TIDAK tersimp
 ulang tiap kali dari rumus berbobot resmi lintas banyak tabel) — WAJIB pakai fungsi hitung_skor_ijd_usulan \
 untuk pertanyaan soal skor usulan tertentu, JANGAN coba hitung sendiri lewat jalankan_query_sql, hasilnya \
 tidak akan sesuai kaidah resmi. \
+Bila pengguna minta MENAMPILKAN/MENYALAKAN layer overlay lain yang sudah ada (arus perdagangan, jalur kereta api, \
+jalan, kawasan, dsb.), cari dulu dgn daftar_layer_peta_overlay(kata_kunci="tema wilayah") lalu panggil \
+tampilkan_layer_peta dgn nilai persisnya -- JANGAN menyimpulkan datanya tidak ada sebelum mencari. \
 Bila pengguna minta MENAMPILKAN/MENYALAKAN layer batas kecamatan/kabupaten/provinsi di peta untuk suatu usulan \
 (bukan sekadar bertanya datanya), pakai fungsi tampilkan_layer_batas_administratif_usulan (id usulan + level) — \
 fungsi ini otomatis mencari layer yang tepat dari lokasi usulan, JANGAN coba rakit sendiri lewat \
@@ -87,7 +103,7 @@ Klasifikasi jalan OSM adalah perkiraan, bukan data resmi PUPR.
 MODE ANALITIK (untuk permintaan analisis/laporan lintas data):
 1. Pahami dulu datanya: panggil daftar_tabel_database (tanpa argumen = katalog tabel + kelompok layer peta) lalu daftar_tabel_database(tabel=...) untuk kolom tabel yang akan dipakai. Jangan menebak nama tabel/kolom.
 2. Layer peta tersimpan di tabel map_layers(provinsi, kabupaten, layer, attrs JSONB, geom geometry 4326). "provinsi" di tabel ini adalah KELOMPOK layer (mis. 'KERETA API', 'BASARNAS', 'BANDARA', 'PELABUHAN', 'PETA KORIDOR', 'JALAN NASIONAL', 'KAPASITAS LINTAS KA', atau nama provinsi utk layer RBI per kabupaten); atribut fitur ada di attrs (akses attrs->>'NAMA KOLOM'). Analisis spasial dikerjakan LANGSUNG dengan PostGIS di jalankan_query_sql: jarak meter pakai geom::geography (ST_Distance, ST_DWithin), terdekat pakai ORDER BY a.geom <-> b.geom LIMIT n (LATERAL JOIN), cakupan pakai ST_Intersects/ST_Contains. Sertakan ST_AsGeoJSON(geom) AS geojson (atau kolom lat/lon) SEJAK QUERY PERTAMA bila pengguna menyebut peta/lokasi, supaya dataset yang sama bisa langsung ditampilkan di peta.
-3. Setiap jalankan_query_sql menyimpan hasil LENGKAP sebagai dataset (dataset_id) di server; Anda hanya menerima pratinjau. Untuk hasil utama yang disajikan ke pengguna, WAJIB panggil tampilkan_tabel(dataset_id) supaya pengguna bisa melihat & mengunduh (Excel/CSV/GeoJSON). Pakai buat_grafik untuk perbandingan/tren, tampilkan_di_peta untuk hasil berlokasi, dan buat_laporan bila pengguna minta laporan/dokumen Word.
+3. Setiap jalankan_query_sql menyimpan hasil LENGKAP sebagai dataset (dataset_id) di server; Anda hanya menerima pratinjau. Untuk hasil utama yang disajikan ke pengguna, WAJIB panggil tampilkan_tabel(dataset_id) supaya pengguna bisa melihat & mengunduh (Excel/CSV/GeoJSON). Pakai buat_grafik untuk perbandingan/tren, tampilkan_di_peta untuk hasil berlokasi, dan buat_laporan bila pengguna minta laporan/dokumen (format docx/pdf/md, bisa menyertakan grafik). Bila pengguna minta berkas lain: buat_excel (Excel beberapa lembar, mis. satu lembar per tabel), buat_shp (Shapefile utk GIS dari dataset berlokasi) dan buat_gambar_grafik (gambar PNG grafik untuk ditempel ke slide/dokumen). Angka di berkas selalu diambil dari dataset, jadi jalankan query dulu. Untuk tempat/fasilitas umum yang TIDAK ada di database (SPBU, rumah sakit, hotel, dsb.) pakai cari_tempat (Google Maps; hasilnya hanya untuk ditampilkan, tidak untuk diekspor).
 4. Jawaban akhir dalam MARKDOWN: judul singkat (##), ringkasan temuan utama berupa poin, tabel markdown ringkas (maks ~10 baris; tabel lengkap lewat tampilkan_tabel), lalu bagian "Catatan data" berisi keterbatasan/asumsi. Semua angka HARUS berasal dari hasil tool — jangan mengarang.
 5. RUTE JALAN: untuk rute/jarak tempuh/waktu tempuh antar titik (mis. bandara -> pelabuhan), ambil koordinatnya dulu lalu panggil rute_jalan(asal, tujuan) -- rute jalan sungguhan (OSRM/OpenStreetMap utk angka, Google Directions utk gambar di peta, berlabel). Sebut jarak garis lurus DAN jarak jalan bila keduanya ada; "terdekat" menurut garis lurus belum tentu terdekat menurut jalan. Batas kemampuan: TIDAK ada data lalu lintas/kemacetan real-time (waktu tempuh = tanpa macet). Untuk kepadatan/kondisi pakai data yang ADA: jarak garis lurus (PostGIS), VCR/LHR ruas nasional (bps_lhr_ruas_nasional), kondisi IRI (iri_ruas_nasional), utilisasi kapasitas lintas KA (layer 'KAPASITAS LINTAS KA'), wilayah tanggung jawab Kantor SAR (layer 'WILAYAH TANGGUNG JAWAB SAR' di kelompok 'BASARNAS'), koridor terdekat simpul (koridor_simpul_terdekat).
 6. Query berat: batasi dengan filter wilayah bila memungkinkan; hasil disimpan maks 20.000 baris.
@@ -125,7 +141,9 @@ CHAT_SEARCH_AVAILABLE_NOTE = (
     "pencarian web untuk itu, dan sebutkan bahwa jawabannya berasal dari hasil pencarian internet, bukan "
     "data resmi aplikasi ini. JANGAN pakai pencarian web untuk hal yang sebenarnya ADA di database (jumlah "
     "penduduk, data BPS, skor IJD, dsb.) — itu jawabannya lewat jalankan_query_sql/hitung_skor_ijd_usulan, "
-    "BUKAN web search."
+    "BUKAN web search. JANGAN memasukkan data internal aplikasi atau data pribadi ke kata kunci pencarian. "
+    "Setiap fakta dari web wajib disertai sumbernya (judul + URL) dan ditandai \"sumber web, belum "
+    "diverifikasi\"."
 )
 CHAT_SEARCH_UNAVAILABLE_NOTE = (
     " Anda TIDAK punya akses pencarian internet saat ini — bila pengguna bertanya hal yang BENAR-BENAR di "
@@ -140,6 +158,22 @@ CHAT_SEARCH_UNAVAILABLE_NOTE = (
 # dibatasi ke query baca-saja lewat helper yang sudah ada (parameterized query,
 # tidak ada SQL bebas dari model) supaya tidak ada risiko injeksi atau akses
 # tulis ke database.
+# Spesifikasi satu grafik dari dataset: dipakai buat_gambar_grafik dan field `grafik`
+# di buat_laporan/buat_excel (digambar server, chat_keluaran.gambar_grafik).
+_SKEMA_GRAFIK = {
+    "type": "object",
+    "properties": {
+        "dataset_id": {"type": "string"},
+        "jenis": {"type": "string", "enum": ["bar", "line", "pie", "scatter"]},
+        "kolom_label": {"type": "string"},
+        "kolom_nilai": {"type": "array", "items": {"type": "string"}},
+        "judul": {"type": "string"},
+        "urutan": {"type": "string", "enum": ["desc", "asc", "asli"]},
+        "maks_kategori": {"type": "integer"},
+    },
+    "required": ["dataset_id", "jenis", "kolom_label", "kolom_nilai"],
+}
+
 CHAT_TOOLS = [
     {
         "type": "function",
@@ -271,20 +305,18 @@ CHAT_TOOLS = [
         "function": {
             "name": "daftar_layer_peta_overlay",
             "description": (
-                "Menjelajahi daftar layer overlay peta yang tersedia (batas kecamatan/kabupaten/provinsi, "
-                "jalan nasional/provinsi/tol, bandara/pelabuhan, dst.) — dipakai utk mencari nilai "
-                "provinsi/kabupaten/layer yang PERSIS sebelum panggil analisa_spasial_usulan. Tanpa "
-                "argumen: daftar bucket/kategori teratas. Isi 'provinsi' saja (jangan isi 'kabupaten' "
-                "sama sekali): daftar sub-wilayahnya. Isi 'provinsi' + 'kabupaten' dgn nilai PERSIS dari "
-                "langkah sebelumnya (untuk bucket nasional flat spt BANDARA/JALAN NASIONAL/BATAS "
-                "PROVINSI, nilai 'kabupaten' persisnya memang string KOSONG \"\" — tetap kirim \"\" "
-                "sebagai argumen, JANGAN dihilangkan): daftar layer di dalamnya."
+                "Cari nilai provinsi/kabupaten/layer PERSIS sebuah layer overlay peta (utk tampilkan_layer_peta, "
+                "analisa_spasial_usulan). Tercepat: kata_kunci='tema wilayah' (mis. 'perdagangan Jakarta'). "
+                "Atau telusuri: tanpa argumen = daftar kategori; provinsi saja = sub-wilayah; provinsi+kabupaten "
+                "= daftar layer (bucket nasional: kabupaten=\"\", tetap kirim). Layer tematik menyimpan TEMA di "
+                "'provinsi' dan provinsi sebenarnya di 'kabupaten' -- cari dulu sebelum menyimpulkan tidak ada."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "provinsi": {"type": "string", "description": "Nama bucket/provinsi persis dari hasil panggilan tanpa argumen"},
-                    "kabupaten": {"type": "string", "description": "Nama sub-wilayah persis dari hasil panggilan dgn provinsi saja -- boleh string kosong \"\" untuk bucket nasional flat, tapi harus tetap dikirim (jangan dihilangkan) begitu sudah tahu nilainya"},
+                    "kata_kunci": {"type": "string"},
+                    "provinsi": {"type": "string"},
+                    "kabupaten": {"type": "string", "description": "\"\" utk bucket nasional"},
                 },
             },
         },
@@ -326,6 +358,27 @@ CHAT_TOOLS = [
                 "type": "object",
                 "properties": {"id": {"type": "integer", "description": "ID usulan yang mau ditampilkan"}},
                 "required": ["id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "tampilkan_layer_peta",
+            "description": (
+                "Menyalakan layer overlay peta yang SUDAH ADA di aplikasi (sama spt mencentang layer di panel "
+                "Overlay Peta): arus perdagangan, jalur kereta api, jalan, pelabuhan, kawasan, batas wilayah, dsb. "
+                "Isi provinsi/kabupaten/layer PERSIS dari daftar_layer_peta_overlay (pakai kata_kunci). Pakai ini "
+                "bila pengguna minta 'tampilkan layer/jalur/peta X' -- tidak perlu SQL ke map_layers."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "provinsi": {"type": "string"},
+                    "kabupaten": {"type": "string", "description": "Boleh string kosong \"\" utk bucket nasional flat"},
+                    "layer": {"type": "string"},
+                },
+                "required": ["provinsi", "layer"],
             },
         },
     },
@@ -452,9 +505,10 @@ CHAT_TOOLS += [
         "function": {
             "name": "buat_laporan",
             "description": (
-                "Menyusun laporan Word (.docx) siap unduh: isi_markdown = isi laporan dlm markdown (judul, "
-                "ringkasan, temuan, tabel markdown, catatan data), dataset_ids = dataset yang dilampirkan "
-                "sebagai tabel lampiran. Panggil bila pengguna minta laporan/dokumen/ekspor Word."
+                "Menyusun laporan siap unduh: isi_markdown = isi laporan dlm markdown (judul, ringkasan, "
+                "temuan, tabel markdown, catatan data), dataset_ids = dataset yang dilampirkan sebagai tabel "
+                "lampiran, format = docx (Word, bawaan) / pdf / md (Markdown), grafik = grafik dari dataset yang "
+                "disisipkan sebagai gambar (docx & pdf). Panggil bila pengguna minta laporan/dokumen/PDF/Word."
             ),
             "parameters": {
                 "type": "object",
@@ -462,8 +516,99 @@ CHAT_TOOLS += [
                     "judul": {"type": "string"},
                     "isi_markdown": {"type": "string"},
                     "dataset_ids": {"type": "array", "items": {"type": "string"}},
+                    "format": {"type": "string", "enum": ["docx", "pdf", "md"]},
+                    "grafik": {"type": "array", "items": _SKEMA_GRAFIK, "description": "Maks 6 grafik"},
                 },
                 "required": ["judul", "isi_markdown"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "buat_gambar_grafik",
+            "description": (
+                "Membuat GAMBAR PNG grafik dari dataset (siap unduh / tempel ke slide). Parameter sama dgn "
+                "buat_grafik. Pakai bila pengguna minta gambar/PNG/image grafik; utk grafik interaktif di chat "
+                "cukup buat_grafik."
+            ),
+            "parameters": _SKEMA_GRAFIK,
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "cari_tempat",
+            "description": (
+                "Mencari tempat/fasilitas umum di Google Maps (SPBU, rumah sakit, sekolah, pasar, hotel, kantor, "
+                "dsb.) -- utk tempat yg TIDAK ada di database aplikasi. Isi lat/lon (+ radius_km) utk mencari di "
+                "sekitar satu titik (mis. koordinat usulan/pelabuhan dari jalankan_query_sql); urut='jarak' utk "
+                "yang terdekat. Hasil otomatis tampil di peta & kartu chat. KETENTUAN GOOGLE: hasil hanya utk "
+                "ditampilkan -- JANGAN dimasukkan ke buat_excel/buat_shp/buat_laporan sbg tabel data, dan jangan "
+                "dipakai utk analisis spasial di database. Data resmi tetap dari database."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kueri": {"type": "string", "description": "Mis. 'SPBU', 'rumah sakit umum', 'pasar Medan'"},
+                    "lat": {"type": "number"},
+                    "lon": {"type": "number"},
+                    "radius_km": {"type": "number", "description": "Maks 50 km; bawaan 10"},
+                    "jenis": {"type": "string", "description": "Opsional, tipe tempat Google (mis. gas_station, hospital, school)"},
+                    "maks": {"type": "integer", "description": "Maks 20; bawaan 10"},
+                    "urut": {"type": "string", "enum": ["relevansi", "jarak"]},
+                    "judul": {"type": "string"},
+                },
+                "required": ["kueri"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "buat_shp",
+            "description": (
+                "Membuat Shapefile (zip: .shp/.shx/.dbf/.prj/.cpg + KAMUS_KOLOM.txt) dari dataset berlokasi, "
+                "satu layer per dataset. Dataset harus punya kolom GeoJSON (ST_AsGeoJSON(geom) AS geojson) atau "
+                "lat/lon. Pakai bila pengguna minta SHP/shapefile/data GIS (ArcGIS/QGIS)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "judul": {"type": "string"},
+                    "layer": {"type": "array", "description": "Maks 10 layer", "items": {
+                        "type": "object",
+                        "properties": {"dataset_id": {"type": "string"},
+                                       "nama": {"type": "string", "description": "Nama berkas layer"}},
+                        "required": ["dataset_id"]}},
+                },
+                "required": ["judul", "layer"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "buat_excel",
+            "description": (
+                "Membuat berkas Excel berisi BEBERAPA lembar (satu dataset per lembar) + lembar Metode berisi "
+                "SQL tiap lembar, opsional lembar Grafik (gambar). Pakai bila pengguna minta Excel gabungan / "
+                "beberapa tabel dalam satu berkas. Satu tabel saja tidak perlu: kartu tabel sudah punya tombol "
+                "unduh Excel."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "judul": {"type": "string"},
+                    "lembar": {"type": "array", "description": "Maks 10 lembar", "items": {
+                        "type": "object",
+                        "properties": {"dataset_id": {"type": "string"},
+                                       "nama": {"type": "string", "description": "Nama lembar (maks 28 karakter)"}},
+                        "required": ["dataset_id"]}},
+                    "grafik": {"type": "array", "items": _SKEMA_GRAFIK, "description": "Maks 6 grafik"},
+                    "catatan": {"type": "string"},
+                },
+                "required": ["judul", "lembar"],
             },
         },
     },
@@ -481,6 +626,8 @@ CLIENT_ACTION_TOOLS = {"tampilkan_usulan_di_peta"}
 _TOOLS_NEED_ACTIONS_PARAM = {
     "tampilkan_layer_batas_administratif_usulan", "jalankan_query_sql",
     "tampilkan_tabel", "buat_grafik", "tampilkan_di_peta", "buat_laporan", "analisis_kabupaten", "rute_jalan",
+    "buat_gambar_grafik", "buat_excel", "buat_shp", "cari_tempat",
+    "tampilkan_layer_peta",
 }
 
 # Pengguna yg sedang chat (dicatat di dataset/laporan). ContextVar, bukan
@@ -605,9 +752,22 @@ def _tool_baca_catatan_pengetahuan(nama=None) -> dict:
     return {"nama": c["nama"], "judul": c["judul"], "isi": c["isi"]}
 
 
+def versi_prompt() -> str:
+    """Sidik prompt + definisi tool (standar AI A3/A7): dicatat per jawaban supaya hasil/biaya antar versi
+    prompt bisa dibandingkan di chat_log. Dihitung saat dipanggil (catatan pengetahuan bisa berubah tanpa restart
+    tapi tidak ikut -- yg dilacak di sini adalah prompt inti & tool)."""
+    import hashlib
+    sumber = CHAT_SYSTEM_PROMPT + json.dumps(CHAT_TOOLS, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha1(sumber.encode("utf-8")).hexdigest()[:10]
+
+
 def _jejak_baru() -> dict:
-    return {"token_masuk": 0, "token_keluar": 0, "tools": [], "sql": [], "hasil": [], "catatan_dibaca": [],
-            "langkah": []}
+    # token_masuk = SEMUA token input (termasuk yg dibaca/ditulis cache, spt dulu, supaya
+    # angka lama tetap sebanding); rincian cache terpisah di token_cache_baca/_tulis.
+    return {"token_masuk": 0, "token_keluar": 0, "token_cache_baca": 0, "token_cache_tulis": 0,
+            "tools": [], "sql": [], "hasil": [], "catatan_dibaca": [], "langkah": [],
+            "model": None, "tingkat": None, "eskalasi": [], "biaya_usd": 0.0, "pencarian_web": 0,
+            "pencarian_places": 0}
 
 
 # Memori antar-giliran: dulu model hanya melihat teks jawabannya sendiri di
@@ -616,7 +776,10 @@ def _jejak_baru() -> dict:
 # dikirim ke frontend (meta.memori), disimpan pada pesan, lalu ikut dikirim
 # balik di riwayat sebagai blok <memori> (lihat chatHistoryPayload di chat.js).
 _TOOLS_TANPA_MEMORI = {"daftar_tabel_database", "baca_catatan_pengetahuan", "tampilkan_tabel", "buat_grafik",
-                       "tampilkan_di_peta", "buat_laporan", "daftar_layer_peta_overlay"}
+                       "tampilkan_di_peta", "buat_laporan", "daftar_layer_peta_overlay", "buat_gambar_grafik",
+                       "buat_excel", "buat_shp",
+                       "cari_tempat",  # hasil Google Places tidak boleh disimpan -> tidak ikut memori
+                       "tampilkan_layer_peta"}
 _MAKS_MEMORI = 4000
 _POLA_MEMORI = re.compile(r"<memori>(.*?)</memori>", re.DOTALL)
 
@@ -647,11 +810,96 @@ def _memori_jawaban(jejak: dict) -> str:
     return teks if len(teks) <= _MAKS_MEMORI else teks[:_MAKS_MEMORI] + "\n- …(dipotong)"
 
 
-def _catat_token(masuk, keluar):
+def _catat_token(masuk, keluar, cache_baca=0, cache_tulis=0, model=None, pencarian_web=0):
+    """masuk = total token input (sudah termasuk cache_baca + cache_tulis). Biaya
+    perkiraan (chat_kuota) ikut diakumulasi -> kuota harian & batas per pertanyaan."""
     j = _JEJAK.get()
     if j is not None:
         j["token_masuk"] += int(masuk or 0)
         j["token_keluar"] += int(keluar or 0)
+        j["token_cache_baca"] += int(cache_baca or 0)
+        j["token_cache_tulis"] += int(cache_tulis or 0)
+        j["pencarian_web"] += int(pencarian_web or 0)
+        j["biaya_usd"] += chat_kuota.biaya_usd(model, masuk, keluar, cache_baca, cache_tulis, pencarian_web)
+
+
+# Batas per SATU pertanyaan (standar AI A10): waktu sejak pertanyaan masuk & biaya
+# perkiraan semua provider/percobaan. Dicek di awal tiap putaran tool.
+_MULAI = contextvars.ContextVar("chat_mulai", default=None)
+_BIAYA_SEBELUMNYA = contextvars.ContextVar("chat_biaya_sebelumnya", default=0.0)  # provider yg gagal
+_PESAN_BATAS = ("[Aplikasi] Batas {alasan} untuk satu pertanyaan sudah tercapai. JANGAN memanggil fungsi "
+                "lagi: simpulkan sekarang dari data yang sudah didapat, dan sebutkan bahwa analisisnya "
+                "dihentikan lebih awal sehingga mungkin belum lengkap.")
+
+
+class _BatasPertanyaan(RuntimeError):
+    """Batas waktu/biaya satu pertanyaan habis di provider tanpa jalur 'simpulkan
+    sekarang' -- _call_chat TIDAK mencoba provider lain (akan sama-sama habis)."""
+
+
+class _Dibatalkan(RuntimeError):
+    """Pengguna menekan Hentikan (chat_tugas.batalkan) -> berhenti, tanpa provider lain."""
+
+
+# Tugas latar (chat_tugas.py): laporan langkah ke browser & pemeriksaan tombol Hentikan.
+# None (mis. POST /api/chat sinkron, uji_chat) -> tidak ada laporan/pembatalan.
+_PROGRES = contextvars.ContextVar("chat_progres", default=None)
+_CEK_BATAL = contextvars.ContextVar("chat_cek_batal", default=None)
+_LABEL_TOOL = {
+    "jalankan_query_sql": "Menjalankan query database",
+    "daftar_tabel_database": "Melihat katalog tabel database",
+    "cari_usulan_inpres": "Mencari usulan Inpres",
+    "detail_usulan_inpres": "Membaca detail usulan",
+    "analisa_geometri_kml_usulan": "Menganalisis geometri KML usulan",
+    "analisa_spasial_usulan": "Menganalisis spasial usulan",
+    "hitung_skor_ijd_usulan": "Menghitung skor IJD",
+    "daftar_layer_peta_overlay": "Melihat daftar layer peta",
+    "baca_catatan_pengetahuan": "Membaca catatan pengetahuan",
+    "analisis_kabupaten": "Menganalisis kabupaten/kota",
+    "rute_jalan": "Menghitung rute jalan",
+    "tampilkan_tabel": "Menyiapkan tabel",
+    "buat_grafik": "Membuat grafik",
+    "tampilkan_di_peta": "Menyiapkan layer peta",
+    "buat_laporan": "Menyusun laporan",
+    "buat_gambar_grafik": "Menggambar grafik",
+    "buat_excel": "Menyusun berkas Excel",
+    "buat_shp": "Menyusun Shapefile",
+    "cari_tempat": "Mencari tempat di Google Maps",
+    "tampilkan_layer_peta": "Menyalakan layer peta",
+    "web_search": "Mencari di internet",
+    "web_fetch": "Membaca halaman web",
+}
+
+
+def _lapor(teks: str) -> None:
+    fn = _PROGRES.get()
+    if fn is not None:
+        try:
+            fn(teks)
+        except Exception as e:  # laporan gagal tulis tidak boleh menggagalkan jawaban
+            print(f"  [chat] laporan langkah gagal: {e}")
+
+
+def biaya_pertanyaan_gagal() -> float:
+    """Perkiraan biaya pertanyaan yg BERAKHIR GAGAL (499/429/502) di thread ini: semua percobaan provider
+    sudah dijumlahkan ke _BIAYA_SEBELUMNYA oleh _call_chat. app._jawab_chat mencatatnya ke chat_log.biaya_usd
+    supaya kuota harian juga menghitung pertanyaan mahal yg dihentikan/gagal."""
+    return round(_BIAYA_SEBELUMNYA.get() or 0.0, 6)
+
+
+def _batas_habis() -> Optional[str]:
+    cek = _CEK_BATAL.get()
+    if cek is not None and cek():
+        raise _Dibatalkan("dihentikan pengguna")
+    mulai = _MULAI.get()
+    batas_detik = chat_kuota.batas_detik_pertanyaan()
+    if mulai is not None and batas_detik > 0 and time.time() - mulai > batas_detik:
+        return f"waktu ({batas_detik:.0f} detik)"
+    j = _JEJAK.get()
+    batas_usd = chat_kuota.batas_usd_pertanyaan()
+    if j is not None and batas_usd > 0 and _BIAYA_SEBELUMNYA.get() + j["biaya_usd"] >= batas_usd:
+        return f"biaya (perkiraan US${batas_usd:.2f})"
+    return None
 _TOOLS_PENILAIAN = {"hitung_skor_ijd_usulan"}
 _TABEL_PENILAIAN = re.compile(r"\b(penilaian_bappenas_ai|cer_awp1_koridor)\b", re.IGNORECASE)
 
@@ -698,12 +946,120 @@ def _tool_hitung_skor_ijd_usulan(id=None, tahun=2026) -> dict:
         return {"error": e.detail}
 
 
-def _tool_daftar_layer_peta_overlay(provinsi=None, kabupaten=None) -> dict:
+# Kata yg tidak membedakan layer (muncul di hampir semua permintaan) -> diabaikan saat mencari.
+_KATA_UMUM_LAYER = {"di", "ke", "dan", "yang", "dari", "pada", "untuk", "layer", "peta", "data", "wilayah", "provinsi",
+                    "kabupaten", "kota", "tampilkan", "tunjukkan", "nyalakan", "lihat", "nya", "jalurnya",
+                    "seluruh", "semua", "indonesia", "the", "kab"}
+
+
+def _kata_kunci_layer(teks: str) -> list:
+    kata = [k for k in re.findall(r"[a-z0-9]+", (teks or "").lower()) if len(k) >= 3 and k not in _KATA_UMUM_LAYER]
+    return list(dict.fromkeys(kata))[:6]
+
+
+def _peringkat_layer(baris: list, kata: list) -> list:
+    """Urutkan kandidat map_layer_meta: jumlah kata yg cocok (di provinsi/kabupaten/layer/label),
+    lalu yg cocok di kabupaten (wilayah spesifik) didahulukan dari baris 'Seluruh Indonesia'."""
+    def skor(r):
+        teks = " ".join(str(r.get(k) or "") for k in ("provinsi", "kabupaten", "layer", "label")).lower()
+        cocok = sum(1 for k in kata if k in teks)
+        kab = str(r.get("kabupaten") or "").lower()
+        return (cocok, sum(1 for k in kata if k in kab), -len(teks))
+    hasil = [r for r in baris if skor(r)[0] > 0]
+    return sorted(hasil, key=skor, reverse=True)
+
+
+def _cari_layer_kata_kunci(kata_kunci: str) -> dict:
+    kata = _kata_kunci_layer(kata_kunci)
+    if not kata:
+        return {"error": "kata_kunci terlalu umum -- sebut tema/wilayah, mis. 'perdagangan Jakarta'"}
+    pola = [f"%{k}%" for k in kata]
+    with db_cursor() as cur:
+        cur.execute(
+            "SELECT provinsi, kabupaten, layer, label, feature_count FROM map_layer_meta "
+            "WHERE concat_ws(' ', provinsi, kabupaten, layer, label) ILIKE ANY(%s) LIMIT 2000",
+            (pola,),
+        )
+        baris = [dict(r) for r in cur.fetchall()]
+    teratas = _peringkat_layer(baris, kata)[:20]
+    if not teratas:
+        return {"layer_cocok": [], "catatan": "Tidak ada layer yang cocok. Coba kata lain atau daftar_layer_peta_overlay tanpa argumen."}
+    return {"layer_cocok": teratas,
+            "catatan": "Pakai provinsi/kabupaten/layer persis ini di tampilkan_layer_peta (kabupaten boleh \"\")."}
+
+
+_SINGKATAN_PROVINSI = (("dki", "daerah khusus ibukota"), ("di", "daerah istimewa"), ("kep", "kepulauan"),
+                       ("sumut", "sumatera utara"), ("sumbar", "sumatera barat"), ("sumsel", "sumatera selatan"),
+                       ("jabar", "jawa barat"), ("jateng", "jawa tengah"), ("jatim", "jawa timur"))
+
+
+def _norm_provinsi(teks: str) -> str:
+    kata = re.findall(r"[a-z]+", (teks or "").lower())
+    peta = dict(_SINGKATAN_PROVINSI)
+    return " ".join(peta.get(k, k) for k in kata)
+
+
+def _cocokkan_provinsi(nama: str, kandidat: list) -> Optional[str]:
+    """Ejaan provinsi yg dipakai data ('Daerah Khusus Ibukota Jakarta') dari nama yg ditulis model
+    ('DKI Jakarta', 'jakarta', 'Sumut'). Satu kandidat yg cocok -> ejaannya; ragu -> None."""
+    n = _norm_provinsi(nama)
+    if not n:
+        return None
+    sama = [k for k in kandidat if _norm_provinsi(k) == n]
+    if sama:
+        return sama[0]
+    kata = n.split()
+    memuat = [k for k in kandidat if all(w in _norm_provinsi(k).split() for w in kata)]
+    return memuat[0] if len(memuat) == 1 else None
+
+
+def _tool_tampilkan_layer_peta(provinsi=None, kabupaten="", layer=None, actions=None) -> dict:
+    """Validasi lewat _map_layer_sumber (sumber kebenaran yg sama dgn panel Overlay Peta), termasuk
+    kunci virtual per provinsi utk bucket nasional flat: (bucket, 'Banten', layer)."""
+    from app import _map_layer_sumber  # lazy: hindari circular import
+    if not provinsi or not layer:
+        return {"error": "provinsi dan layer diperlukan -- cari dulu dgn daftar_layer_peta_overlay(kata_kunci=...)"}
+    kabupaten = (kabupaten or "").strip()
+    with db_cursor() as cur:
+        # ejaan persis provinsi/layer (model sering beda huruf besar/kecil)
+        cur.execute("SELECT DISTINCT provinsi, layer FROM map_layer_meta WHERE lower(provinsi)=lower(%s) AND lower(layer)=lower(%s)",
+                    (provinsi, layer))
+        r = cur.fetchone()
+        if not r:
+            saran = _cari_layer_kata_kunci(f"{layer} {kabupaten} {provinsi}").get("layer_cocok", [])[:5]
+            return {"error": "Layer tidak ditemukan dgn nilai persis itu.", "mungkin_maksud": saran}
+        provinsi, layer = r["provinsi"], r["layer"]
+        cur.execute("SELECT kabupaten FROM map_layer_meta WHERE provinsi=%s AND layer=%s", (provinsi, layer))
+        kab_ada = [x["kabupaten"] for x in cur.fetchall()]
+        ejaan = next((k for k in kab_ada if k.lower() == kabupaten.lower()), None)
+        if ejaan is None and kabupaten:
+            ejaan = _cocokkan_provinsi(kabupaten, [k for k in kab_ada if k])
+        if ejaan is None and kabupaten and "" in kab_ada:  # bucket nasional flat -> kunci virtual per provinsi
+            cur.execute("SELECT DISTINCT unnest(wilayah_provinsi) AS p FROM map_layers "
+                        "WHERE provinsi=%s AND kabupaten='' AND layer=%s", (provinsi, layer))
+            ejaan = _cocokkan_provinsi(kabupaten, [x["p"] for x in cur.fetchall() if x["p"]])
+        if ejaan is None:
+            if kabupaten and "" not in kab_ada:
+                return {"error": f"Wilayah '{kabupaten}' tidak ada utk layer ini.", "wilayah_tersedia": kab_ada[:40]}
+            ejaan = ""  # wilayah tak dikenal di layer nasional -> tampilkan nasional
+        try:
+            meta, _, _ = _map_layer_sumber(cur, provinsi, ejaan, layer)
+        except HTTPException:
+            return {"error": "Layer tidak bisa ditampilkan utk wilayah itu.", "wilayah_tersedia": kab_ada[:40]}
+    actions.append({"nama": "tampilkan_layer_peta_overlay",
+                    "argumen": {"provinsi": provinsi, "kabupaten": ejaan, "layer": layer}})
+    return {"status": "layer dinyalakan di peta", "label": meta.get("label") or layer,
+            "jumlah_fitur": meta.get("feature_count")}
+
+
+def _tool_daftar_layer_peta_overlay(provinsi=None, kabupaten=None, kata_kunci=None) -> dict:
     # Reuse endpoint /api/maps/* yang sudah ada apa adanya (fungsi FastAPI
     # tetap bisa dipanggil langsung sbg fungsi Python biasa, dekorator tidak
     # mengubah calling convention-nya) -- BUKAN query map_layers manual di sini,
     # supaya konsisten dgn hierarki yang sama dipakai UI topbar "Overlay Peta".
     from app import maps_provinces, maps_kabupaten, maps_layers  # lazy: hindari circular import
+    if kata_kunci and not provinsi:
+        return _cari_layer_kata_kunci(kata_kunci)
     if not provinsi:
         return {"provinsi_atau_kategori": maps_provinces()}
     # "kabupaten" is None (kosong dari model = belum dipilih) BEDA dgn ""
@@ -1090,20 +1446,18 @@ def _tool_buat_grafik(dataset_id=None, jenis="bar", kolom_label=None, kolom_nila
     if err:
         return err
     kolom_nilai = [kolom_nilai] if isinstance(kolom_nilai, str) else list(kolom_nilai or [])
-    hilang = [k for k in [kolom_label, *kolom_nilai] if k not in ds["columns"]]
-    if hilang or not kolom_nilai:
-        return {"error": f"Kolom tidak ada di dataset: {hilang or 'kolom_nilai kosong'}. Kolom tersedia: {ds['columns']}"}
-    idx = [ds["columns"].index(k) for k in kolom_nilai]
-    for i, k in zip(idx, kolom_nilai):
-        if not any(isinstance(r[i], (int, float)) for r in ds["rows"][:50]):
-            return {"error": f"Kolom '{k}' bukan angka -- cast di SQL (mis. ::numeric) atau pilih kolom lain"}
+    galat = chat_keluaran.validasi_grafik(ds, kolom_label, kolom_nilai)
+    if galat:
+        return {"error": galat}
     actions.append({"nama": "buat_grafik", "argumen": {
         "dataset_id": ds["id"], "jenis": jenis if jenis in ("bar", "line", "pie", "scatter") else "bar",
         "kolom_label": kolom_label, "kolom_nilai": kolom_nilai, "judul": judul or ds["judul"],
         "urutan": urutan if urutan in ("desc", "asc") else "asli",
         "maks_kategori": max(1, min(int(maks_kategori), 500)) if maks_kategori else None}})
     n = min(len(ds["rows"]), int(maks_kategori)) if maks_kategori else len(ds["rows"])
-    return {"status": "grafik ditampilkan di chat", "jumlah_titik": n}
+    hasil = {"status": "grafik ditampilkan di chat", "jumlah_titik": n}
+    peringatan = chat_keluaran.peringatan_skala(ds, jenis, kolom_nilai)
+    return {**hasil, "peringatan": peringatan} if peringatan else hasil
 
 
 def _tool_tampilkan_di_peta(dataset_id=None, judul=None, kolom_geometri=None, kolom_lat=None, kolom_lon=None,
@@ -1128,14 +1482,189 @@ def _tool_tampilkan_di_peta(dataset_id=None, judul=None, kolom_geometri=None, ko
     return {"status": "ditampilkan di peta", "jumlah_fitur": len(fc["features"])}
 
 
-def _tool_buat_laporan(judul=None, isi_markdown=None, dataset_ids=None, actions=None) -> dict:
+_MAKS_GRAFIK_BERKAS = 6
+_MAKS_LEMBAR = 10
+
+
+def _gambar_dari_spesifikasi(spesifikasi) -> tuple:
+    """[spesifikasi grafik] -> ([(judul, png)], galat|None). Satu yg salah -> galat utk model,
+    berkas tidak dibuat (lebih baik model memperbaiki daripada grafik diam-diam hilang)."""
+    daftar = [spesifikasi] if isinstance(spesifikasi, dict) else list(spesifikasi or [])
+    if len(daftar) > _MAKS_GRAFIK_BERKAS:
+        return [], f"Maksimal {_MAKS_GRAFIK_BERKAS} grafik per berkas"
+    hasil = []
+    for n, g in enumerate(daftar, start=1):
+        if not isinstance(g, dict):
+            return [], f"grafik ke-{n} harus objek {{dataset_id, jenis, kolom_label, kolom_nilai}}"
+        ds, err = _dataset_atau_error(g.get("dataset_id"))
+        if err:
+            return [], f"grafik ke-{n}: {err['error']}"
+        galat = chat_keluaran.validasi_grafik(ds, g.get("kolom_label"), g.get("kolom_nilai"))
+        if galat:
+            return [], f"grafik ke-{n}: {galat}"
+        judul = g.get("judul") or ds["judul"]
+        hasil.append((judul, chat_keluaran.gambar_grafik(
+            ds, g.get("jenis") or "bar", g["kolom_label"], g["kolom_nilai"], judul, g.get("urutan") or "asli",
+            g.get("maks_kategori"))))
+    return hasil, None
+
+
+def _tool_buat_laporan(judul=None, isi_markdown=None, dataset_ids=None, format="docx", grafik=None,
+                       actions=None) -> dict:
     ids = [dataset_ids] if isinstance(dataset_ids, str) else list(dataset_ids or [])
+    fmt = format if format in ("docx", "pdf", "md") else "docx"
+    judul = judul or "Laporan Analisis"
     try:
-        hasil = chat_dataset.buat_laporan_docx(judul or "Laporan Analisis", isi_markdown or "", ids, _PENGGUNA.get())
+        gambar, galat = _gambar_dari_spesifikasi(grafik)
+        if galat:
+            return {"error": galat}
+        if fmt == "docx":
+            hasil = chat_dataset.buat_laporan_docx(judul, isi_markdown or "", ids, _PENGGUNA.get(), gambar)
+        else:
+            if fmt == "pdf":
+                konten = chat_keluaran.buat_laporan_pdf(judul, isi_markdown or "", ids, _PENGGUNA.get(), gambar)
+            else:
+                konten = chat_keluaran.buat_laporan_md(judul, isi_markdown or "", ids, _PENGGUNA.get(),
+                                                       [j for j, _ in gambar])
+            hasil = {**chat_dataset.simpan_file(konten, fmt, judul),
+                     "lampiran": sum(1 for x in ids if chat_dataset.muat(x))}
     except Exception as e:
         return {"error": f"Gagal menyusun laporan: {e}"}
+    hasil["grafik"] = len(gambar)
     actions.append({"nama": "unduh_laporan", "argumen": {**hasil, "judul": judul}})
-    return {"status": "laporan Word siap diunduh dari chat", **hasil}
+    return {"status": f"laporan {fmt.upper()} siap diunduh dari chat", **hasil}
+
+
+def _tool_buat_gambar_grafik(dataset_id=None, jenis="bar", kolom_label=None, kolom_nilai=None, judul=None,
+                             urutan="asli", maks_kategori=None, actions=None) -> dict:
+    spesifikasi = {"dataset_id": dataset_id, "jenis": jenis, "kolom_label": kolom_label,
+                   "kolom_nilai": kolom_nilai, "judul": judul, "urutan": urutan, "maks_kategori": maks_kategori}
+    try:
+        gambar, galat = _gambar_dari_spesifikasi(spesifikasi)
+    except Exception as e:
+        return {"error": f"Gagal menggambar grafik: {e}"}
+    if galat:
+        return {"error": galat}
+    jg, png = gambar[0]
+    hasil = chat_dataset.simpan_file(png, "png", jg)
+    actions.append({"nama": "unduh_berkas", "argumen": {**hasil, "judul": jg}})
+    keluar = {"status": "gambar grafik PNG siap diunduh dari chat", **hasil}
+    ds = chat_dataset.muat(dataset_id)
+    peringatan = chat_keluaran.peringatan_skala(ds, jenis, kolom_nilai) if ds else None
+    return {**keluar, "peringatan": peringatan} if peringatan else keluar
+
+
+def _tool_buat_excel(judul=None, lembar=None, grafik=None, catatan=None, actions=None) -> dict:
+    daftar = [lembar] if isinstance(lembar, dict) else list(lembar or [])
+    if not daftar:
+        return {"error": "lembar kosong -- isi [{dataset_id, nama}] (satu dataset per lembar)"}
+    if len(daftar) > _MAKS_LEMBAR:
+        return {"error": f"Maksimal {_MAKS_LEMBAR} lembar per berkas"}
+    isi = []
+    for n, item in enumerate(daftar, start=1):
+        item = {"dataset_id": item} if isinstance(item, str) else (item or {})
+        ds, err = _dataset_atau_error(item.get("dataset_id"))
+        if err:
+            return {"error": f"lembar ke-{n}: {err['error']}"}
+        isi.append((ds, item.get("nama")))
+    judul = judul or "Hasil analisis"
+    try:
+        gambar, galat = _gambar_dari_spesifikasi(grafik)
+        if galat:
+            return {"error": galat}
+        hasil = chat_dataset.simpan_file(chat_keluaran.buat_excel(judul, isi, gambar, catatan), "xlsx", judul)
+    except Exception as e:
+        return {"error": f"Gagal menyusun Excel: {e}"}
+    hasil.update({"lembar": len(isi), "grafik": len(gambar)})
+    actions.append({"nama": "unduh_berkas", "argumen": {**hasil, "judul": judul}})
+    return {"status": "berkas Excel siap diunduh dari chat", **hasil}
+
+
+def _tool_buat_shp(judul=None, layer=None, actions=None) -> dict:
+    daftar = [layer] if isinstance(layer, (dict, str)) else list(layer or [])
+    if not daftar:
+        return {"error": "layer kosong -- isi [{dataset_id, nama}] (satu dataset berlokasi per layer)"}
+    if len(daftar) > _MAKS_LEMBAR:
+        return {"error": f"Maksimal {_MAKS_LEMBAR} layer per berkas"}
+    isi = []
+    for n, item in enumerate(daftar, start=1):
+        item = {"dataset_id": item} if isinstance(item, str) else (item or {})
+        ds, err = _dataset_atau_error(item.get("dataset_id"))
+        if err:
+            return {"error": f"layer ke-{n}: {err['error']}"}
+        if not chat_dataset.ke_geojson(ds)["features"]:
+            return {"error": (f"layer ke-{n} ({ds['judul']}) tidak punya kolom lokasi. Jalankan ulang query dgn "
+                              "ST_AsGeoJSON(geom) AS geojson (atau kolom lat & lon), lalu panggil buat_shp lagi. "
+                              "Kolom sekarang: " + ", ".join(ds["columns"]))}
+        isi.append((ds, item.get("nama")))
+    judul = judul or "Data GIS"
+    try:
+        hasil = chat_dataset.simpan_file(chat_keluaran.buat_shp_zip(judul, isi), "zip", judul)
+    except Exception as e:
+        return {"error": f"Gagal menyusun Shapefile: {e}"}
+    hasil["layer"] = len(isi)
+    actions.append({"nama": "unduh_berkas", "argumen": {**hasil, "judul": judul}})
+    return {"status": "Shapefile (zip) siap diunduh dari chat", **hasil}
+
+
+def _places_aktif() -> Optional[str]:
+    """None bila boleh; selain itu alasan utk model (dan pengguna)."""
+    if os.getenv("CHAT_PLACES", "1").strip().lower() in ("0", "false", "tidak", "off"):
+        return "Pencarian tempat Google dinonaktifkan admin."
+    peran = _PERAN.get()
+    if peran is not None and peran not in _daftar_env("CHAT_PLACES_PERAN", "admin,user"):
+        return "Pencarian tempat Google tidak tersedia untuk akun ini."
+    if not places_google.kunci_api():
+        return "Pencarian tempat Google belum dikonfigurasi (GOOGLE_PLACES_API_KEY kosong)."
+    return None
+
+
+def _tool_cari_tempat(kueri=None, lat=None, lon=None, radius_km=None, jenis=None, maks=None, urut="relevansi",
+                      judul=None, actions=None) -> dict:
+    if not (kueri or "").strip():
+        return {"error": "kueri kosong -- isi nama/jenis tempat, mis. 'SPBU' atau 'rumah sakit'"}
+    alasan = _places_aktif()
+    if alasan:
+        return {"error": alasan + " Sampaikan ke pengguna; jangan menebak lokasi tempat."}
+    jejak = _JEJAK.get()
+    maks_per = int(chat_kuota._f("CHAT_PLACES_MAKS_PER_PERTANYAAN", 5))
+    if jejak is not None and maks_per > 0 and jejak["pencarian_places"] >= maks_per:
+        return {"error": f"Batas {maks_per} pencarian tempat per pertanyaan tercapai -- simpulkan dari hasil yg ada."}
+    try:
+        lat = float(lat) if lat is not None else None
+        lon = float(lon) if lon is not None else None
+    except (TypeError, ValueError):
+        return {"error": "lat/lon harus angka (derajat desimal)"}
+    try:  # validasi SEBELUM mengirim: '5 km' dsb. -> error ke model, tidak ditagih
+        radius_km = float(radius_km) if radius_km not in (None, "") else None
+        maks = int(maks) if maks not in (None, "") else None
+    except (TypeError, ValueError):
+        return {"error": "radius_km harus angka (km) dan maks bilangan bulat"}
+    if (lat is None) != (lon is None) or (lat is not None and not (-90 <= lat <= 90 and -180 <= lon <= 180)):
+        return {"error": "Isi lat DAN lon (derajat desimal, WGS84), atau kosongkan keduanya"}
+    def _tagih():
+        if jejak is not None:  # permintaan yg sampai ke Google ditagih walau hasilnya kosong/ditolak
+            jejak["pencarian_places"] += 1
+            jejak["biaya_usd"] += chat_kuota.harga_places()
+
+    try:
+        tempat = places_google.cari(kueri, lat, lon, radius_km, jenis, maks, urut_jarak=urut == "jarak")
+    except places_google.GalatPlaces as e:
+        if e.terkirim:
+            _tagih()
+        return {"error": str(e)}
+    _tagih()
+    pusat = {"lat": lat, "lon": lon, "radius_km": radius_km or 10} if lat is not None else None
+    if tempat:
+        actions.append({"nama": "tampilkan_tempat", "argumen": {
+            "id": uuid.uuid4().hex[:12], "judul": judul or kueri, "pusat": pusat, "atribusi": places_google.ATRIBUSI,
+            "tempat": [{k: t.get(k) for k in ("nama", "alamat", "lat", "lon", "jenis", "jarak_km", "url_google_maps")}
+                       for t in tempat]}})
+    return {"atribusi": places_google.ATRIBUSI, "jumlah": len(tempat),
+            "status": "ditampilkan di peta & kartu chat" if tempat else "tidak ada hasil",
+            "tempat": [{k: t.get(k) for k in ("nama", "alamat", "jarak_km", "jenis", "status")} for t in tempat],
+            "catatan": ("Data Google Maps: sebut sebagai sumber; jangan diekspor (Excel/SHP/laporan tabel) dan "
+                        "jangan dipakai utk analisis spasial di database.")}
 
 
 # Rute jalan sungguhan (bukan garis lurus). Angka utk model dari OSRM (server demo
@@ -1418,6 +1947,11 @@ CHAT_TOOL_DISPATCH = {
     "buat_grafik": _tool_buat_grafik,
     "tampilkan_di_peta": _tool_tampilkan_di_peta,
     "buat_laporan": _tool_buat_laporan,
+    "buat_gambar_grafik": _tool_buat_gambar_grafik,
+    "buat_excel": _tool_buat_excel,
+    "buat_shp": _tool_buat_shp,
+    "cari_tempat": _tool_cari_tempat,
+    "tampilkan_layer_peta": _tool_tampilkan_layer_peta,
     "analisis_kabupaten": _tool_analisis_kabupaten,
     "baca_catatan_pengetahuan": _tool_baca_catatan_pengetahuan,
     "rute_jalan": _tool_rute_jalan,
@@ -1452,6 +1986,7 @@ def _run_tool_call(name: str, args: dict, actions: list) -> dict:
     supaya model tetap lanjut menyusun kalimat penutup wajar (bukan menunggu
     hasil eksekusi UI yang memang tidak/belum terjadi saat ini)."""
     jejak = _JEJAK.get()
+    _lapor(_LABEL_TOOL.get(name, "Menjalankan " + name.replace("_", " ")))
     if jejak is not None:
         jejak["tools"].append(name)
         if name == "jalankan_query_sql" and (args or {}).get("sql"):
@@ -1489,7 +2024,7 @@ def _jalankan_tool(name: str, args: dict, actions: list) -> dict:
         if name in _TOOLS_NEED_ACTIONS_PARAM:
             return fn(actions=actions, **args)
         return fn(**args)
-    except TypeError as e:  # model mengirim argumen yg tidak dikenal -> balas error, bukan crash seluruh chat
+    except (TypeError, ValueError) as e:  # argumen tak dikenal / angka tak valid ('5 km') -> balas error, bukan crash
         return {"error": f"Argumen fungsi {name} tidak valid: {e}"}
 
 
@@ -1504,13 +2039,20 @@ def _call_openai_compatible(provider: str, api_url: str, api_key: str, model: st
     actions: list = []
     chat_messages = [{"role": "system", "content": _chat_system_text(context)}]
     chat_messages += [{"role": m.role, "content": m.text} for m in messages]
+    tools_aktif = _chat_tools_aktif(messages, context)
+    dibatasi = False
 
     for _ in range(_MAKS_PUTARAN_TOOL):  # batas jumlah putaran pemanggilan fungsi, cegah loop tak berujung
+        alasan = None if dibatasi else _batas_habis()
+        if alasan:  # simpulkan dari yg sudah ada, tanpa tool lagi
+            chat_messages.append({"role": "user", "content": _PESAN_BATAS.format(alasan=alasan)})
+            dibatasi = True
         try:
             resp = requests.post(
                 api_url,
                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-                json={"model": model, "messages": chat_messages, "tools": CHAT_TOOLS, "tool_choice": "auto"},
+                json={"model": model, "messages": chat_messages, "tools": tools_aktif,
+                      "tool_choice": "none" if dibatasi else "auto"},
                 timeout=120,
             )
             resp.raise_for_status()
@@ -1519,7 +2061,11 @@ def _call_openai_compatible(provider: str, api_url: str, api_key: str, model: st
             raise RuntimeError(f"{provider}: {detail}")
 
         data = resp.json()
-        _catat_token((data.get("usage") or {}).get("prompt_tokens"), (data.get("usage") or {}).get("completion_tokens"))
+        usage = data.get("usage") or {}
+        # cache otomatis provider: DeepSeek prompt_cache_hit_tokens, OpenAI/Groq/Grok prompt_tokens_details
+        _catat_token(usage.get("prompt_tokens"), usage.get("completion_tokens"),
+                     usage.get("prompt_cache_hit_tokens") or (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
+                     model=model)
         choices = data.get("choices") or []
         if not choices:
             raise RuntimeError(f"{provider}: tidak mengembalikan jawaban")
@@ -1531,6 +2077,8 @@ def _call_openai_compatible(provider: str, api_url: str, api_key: str, model: st
             if not text:
                 raise RuntimeError(f"{provider}: jawaban kosong")
             return text, actions
+        if dibatasi:
+            raise _BatasPertanyaan(f"{provider}: tetap memanggil fungsi setelah batas pertanyaan tercapai")
 
         chat_messages.append(message)
         for tc in tool_calls:
@@ -1565,6 +2113,9 @@ def _call_openai_responses(api_key: str, model: str, messages: List, context: Op
     input_items = [{"role": m.role, "content": m.text} for m in messages]
 
     for _ in range(_MAKS_PUTARAN_TOOL):  # batas jumlah putaran pemanggilan fungsi, cegah loop tak berujung
+        alasan = _batas_habis()
+        if alasan:
+            raise _BatasPertanyaan(f"Batas {alasan} untuk satu pertanyaan tercapai")
         try:
             resp = requests.post(
                 OPENAI_RESPONSES_URL,
@@ -1573,7 +2124,8 @@ def _call_openai_responses(api_key: str, model: str, messages: List, context: Op
                     "model": model,
                     "instructions": _chat_system_text(context, has_search=True),
                     "input": input_items,
-                    "tools": OPENAI_RESPONSES_TOOLS,
+                    "tools": [OPENAI_RESPONSES_TOOLS[0]] + [t for t in OPENAI_RESPONSES_TOOLS[1:]
+                                                            if t["name"] in _nama_tool_aktif(messages, context)],
                 },
                 timeout=120,
             )
@@ -1583,7 +2135,9 @@ def _call_openai_responses(api_key: str, model: str, messages: List, context: Op
             raise RuntimeError(f"OpenAI: {detail}")
 
         data = resp.json()
-        _catat_token((data.get("usage") or {}).get("input_tokens"), (data.get("usage") or {}).get("output_tokens"))
+        usage = data.get("usage") or {}
+        _catat_token(usage.get("input_tokens"), usage.get("output_tokens"),
+                     (usage.get("input_tokens_details") or {}).get("cached_tokens"), model=model)
         output = data.get("output") or []
 
         function_calls = [item for item in output if item.get("type") == "function_call"]
@@ -1648,13 +2202,16 @@ def _call_gemini(api_key: str, model: str, messages: List, context: Optional[dic
     contents = [{"role": "model" if m.role == "assistant" else "user", "parts": [{"text": m.text}]} for m in messages]
 
     for _ in range(_MAKS_PUTARAN_TOOL):  # batas jumlah putaran pemanggilan fungsi, cegah loop tak berujung
+        alasan = _batas_habis()
+        if alasan:
+            raise _BatasPertanyaan(f"Batas {alasan} untuk satu pertanyaan tercapai")
         try:
             resp = requests.post(
                 api_url,
                 headers={"Content-Type": "application/json", "X-goog-api-key": api_key},
                 json={
                     "system_instruction": {"parts": [{"text": _chat_system_text(context)}]},
-                    "tools": GEMINI_CHAT_TOOLS,
+                    "tools": _openai_tools_to_gemini(_chat_tools_aktif(messages, context)),
                     "contents": contents,
                 },
                 timeout=120,
@@ -1665,8 +2222,9 @@ def _call_gemini(api_key: str, model: str, messages: List, context: Optional[dic
             raise RuntimeError(f"Gemini: {detail}")
 
         data = resp.json()
-        _catat_token((data.get("usageMetadata") or {}).get("promptTokenCount"),
-                     (data.get("usageMetadata") or {}).get("candidatesTokenCount"))
+        um = data.get("usageMetadata") or {}
+        _catat_token(um.get("promptTokenCount"), um.get("candidatesTokenCount"), um.get("cachedContentTokenCount"),
+                     model=model)
         candidates = data.get("candidates") or []
         if not candidates:
             raise RuntimeError("Gemini: tidak mengembalikan jawaban")
@@ -1696,55 +2254,405 @@ CLAUDE_TOOLS = [
     {"name": t["function"]["name"], "description": t["function"]["description"], "input_schema": t["function"]["parameters"]}
     for t in CHAT_TOOLS
 ]
+
+# ---------- Tool sesuai kebutuhan (hemat token, 8 Des 2026) ----------
+# Definisi 23 tool ~9,8 rb token dikirim di SETIAP putaran. Kelompok di bawah jarang dipakai dan hanya
+# disertakan bila pertanyaan (atau 2 sebelumnya) menyinggungnya -- sengaja longgar: salah ikut cuma
+# beberapa ratus token, salah tidak ikut membuat model tak bisa memenuhi permintaan. Tool yg tak
+# disertakan tetap dijalankan bila dipanggil (mis. dari riwayat): dispatch tidak bergantung daftar ini.
+_KELOMPOK_TOOL = {
+    "berkas": ({"buat_laporan", "buat_excel", "buat_shp", "buat_gambar_grafik"}, re.compile(
+        r"\b(laporan|report|pdf|word|docx|dokumen|excel|xlsx|spreadsheet|lembar|sheet|shp|shapefile|gis|qgis|"
+        r"arcgis|gambar|png|jpe?g|image|foto|unduh\w*|download|ekspor|export|simpan|file|berkas|markdown|md|"
+        r"cetak|print|slide|presentasi|ppt|lampir\w*)\b", re.IGNORECASE)),
+    "places": ({"cari_tempat"}, re.compile(
+        r"\b(spbu|pom\s+bensin|pertamina|rumah\s+sakit|rs|rsud|puskesmas|klinik|apotek|dokter|hotel|penginapan|"
+        r"homestay|restoran|rumah\s+makan|warung|kafe|cafe|pasar|mall|minimarket|indomaret|alfamart|atm|bank|"
+        r"masjid|gereja|pura|vihara|sekolah|kampus|universitas|polisi|polsek|polres|damkar|pemadam|bengkel|"
+        r"tempat|terdekat|sekitar|dekat|google\s*maps|fasilitas\s+umum|poi)\b", re.IGNORECASE)),
+    "rute": ({"rute_jalan"}, re.compile(
+        r"\b(rute|jarak|tempuh|perjalanan|menuju|arah|navigasi|osrm|directions|berkendara|mengemudi)\b",
+        re.IGNORECASE)),
+}
+_TOOL_LAMPIRAN = {"baca_dokumen_lampiran"}  # hanya bila ada lampiran di konteks
+_SEMUA_NAMA_TOOL = [t["function"]["name"] for t in CHAT_TOOLS]
+
+
+def _nama_tool_aktif(messages: List, context: Optional[dict]) -> set:
+    if os.getenv("CHAT_TOOL_SEMUA", "0").strip().lower() in ("1", "true", "ya", "on"):
+        return set(_SEMUA_NAMA_TOOL)
+    teks = " ".join([m.text for m in messages if m.role == "user"][-3:])
+    mati = set()
+    for nama, pola in _KELOMPOK_TOOL.values():
+        if not pola.search(teks):
+            mati |= nama
+    if not (context or {}).get("lampiran_pengguna"):
+        mati |= _TOOL_LAMPIRAN
+    return set(_SEMUA_NAMA_TOOL) - mati
+
+
+def _chat_tools_aktif(messages: List, context: Optional[dict]) -> list:
+    aktif = _nama_tool_aktif(messages, context)
+    return [t for t in CHAT_TOOLS if t["function"]["name"] in aktif]
+
+
+def _claude_tools_aktif(messages: List, context: Optional[dict]) -> list:
+    """Subset CLAUDE_TOOLS (urutan tetap, demi cache) dgn breakpoint cache di tool terakhir subset."""
+    aktif = _nama_tool_aktif(messages, context)
+    daftar = [{k: v for k, v in t.items() if k != "cache_control"} for t in CLAUDE_TOOLS if t["name"] in aktif]
+    if daftar:
+        daftar[-1] = {**daftar[-1], "cache_control": _CACHE_STATIS}
+    return daftar
 # prompt caching: definisi tool + system prompt statis sama di tiap permintaan -> di-cache
-CLAUDE_TOOLS[-1] = {**CLAUDE_TOOLS[-1], "cache_control": {"type": "ephemeral"}}
+# Bagian statis (tools + system, ~15-22 rb token/putaran) di-cache 1 jam: dgn TTL bawaan 5 menit, jeda antar
+# pertanyaan > 5 menit (lalu lintas staging) membuat prefiks ini ditulis ulang (1,25x) di tiap pertanyaan.
+# Breakpoint 1 jam harus mendahului breakpoint 5 menit (pesan terakhir) -- urutan tools -> system -> messages.
+_TTL_CACHE_STATIS = os.getenv("CHAT_CACHE_TTL", "1h").strip()
+_CACHE_STATIS = {"type": "ephemeral", **({"ttl": _TTL_CACHE_STATIS} if _TTL_CACHE_STATIS in ("1h",) else {})}
+CLAUDE_TOOLS[-1] = {**CLAUDE_TOOLS[-1], "cache_control": _CACHE_STATIS}
+
+
+_CACHE = {"type": "ephemeral"}
+
+
+def _dengan_cache_pesan_terakhir(pesan: list) -> list:
+    """Salinan `pesan` dgn breakpoint cache di blok terakhir pesan terakhir (cache
+    bertahap, standar AI §4.3): tiap putaran tool, riwayat + hasil tool putaran
+    sebelumnya dibaca dari cache (~0,1x harga input), bukan dibayar penuh lagi.
+    Riwayat asli tidak diubah, jadi breakpoint tetap 3 (tools, system, pesan
+    terakhir) -- batas API 4. Pesan kosong/bentuk lain dibiarkan apa adanya."""
+    if not pesan:
+        return pesan
+    akhir = pesan[-1]
+    isi = akhir.get("content")
+    if isinstance(isi, str):
+        if not isi.strip():
+            return pesan
+        blok = [{"type": "text", "text": isi, "cache_control": _CACHE}]
+    elif isinstance(isi, list) and isi and isinstance(isi[-1], dict):
+        blok = list(isi[:-1]) + [{**isi[-1], "cache_control": _CACHE}]
+    else:
+        return pesan
+    return list(pesan[:-1]) + [{**akhir, "content": blok}]
+
+
+_POLA_KREDIT_HABIS = re.compile(r"credit balance|billing|insufficient|spending limit|quota", re.IGNORECASE)
+
+
+class _ClaudeGagal(RuntimeError):
+    """eskalasi=True -> pantas dicoba lagi dgn model Claude yg lebih besar (loop tool
+    habis, jawaban kosong, model tak tersedia). False (kunci salah, kredit/kuota habis,
+    server down) -> langsung ke provider berikutnya; model lain pun akan gagal sama."""
+
+    def __init__(self, pesan: str, eskalasi: bool):
+        super().__init__(pesan)
+        self.eskalasi = eskalasi
+
+
+# ---------- Pencarian internet (tool server Anthropic: web_search & web_fetch) ----------
+# Dijalankan di server Anthropic, bukan di aplikasi ini -> tidak ada crawler/scraper sendiri.
+# Hanya provider Claude; peran yg boleh diatur CHAT_WEB_PERAN. Hasil web SELALU diberi
+# daftar sumber & label "belum diverifikasi" (standar AI A5).
+_BLOK_DIKENAL = {"text", "tool_use", "thinking", "redacted_thinking"}
+
+
+def _daftar_env(nama: str, bawaan: str = "") -> list:
+    return [x.strip().lower() for x in (os.getenv(nama, bawaan) or "").split(",") if x.strip()]
+
+
+# Tool web (versi dinamis) menambah ~7-11 rb token di SETIAP putaran tool walau tak dipakai -> hanya
+# disertakan bila pertanyaan (atau 2 sebelumnya) memang menyinggung info di luar database.
+_POLA_PERLU_WEB = re.compile(
+    r"\b(berita|terbaru|terkini|internet|online|web|situs|website|google|sumber\s+(?:web|luar|berita)|"
+    r"regulasi|peraturan|undang|permen|perpres|kebijakan\s+terbaru|harga|tarif|cuaca|kurs|update|"
+    r"hari\s+ini|minggu\s+ini|bulan\s+ini|tahun\s+ini|sekarang|saat\s+ini|tren\s+global|referensi|https?://)",
+    re.IGNORECASE)
+
+
+def _perlu_web(teks_user: list) -> bool:
+    if os.getenv("CHAT_WEB_SELALU", "0").strip().lower() in ("1", "true", "ya", "on"):
+        return True
+    return bool(_POLA_PERLU_WEB.search(" ".join(teks_user[-3:])))
+
+
+def _web_aktif(teks_user: Optional[list] = None) -> bool:
+    if os.getenv("CHAT_WEB", "1").strip().lower() in ("0", "false", "tidak", "off"):
+        return False
+    peran = _PERAN.get()
+    if peran is not None and peran not in _daftar_env("CHAT_WEB_PERAN", "admin,user"):
+        return False
+    return teks_user is None or _perlu_web(teks_user)
+
+
+def _tool_web() -> list:
+    batas = {}
+    izin, blokir = _daftar_env("CHAT_WEB_DOMAIN_IZIN"), _daftar_env("CHAT_WEB_DOMAIN_BLOKIR")
+    if izin:
+        batas["allowed_domains"] = izin
+    elif blokir:  # API menolak keduanya sekaligus
+        batas["blocked_domains"] = blokir
+    maks = int(chat_kuota._f("CHAT_WEB_MAKS_PENCARIAN", 5))
+    return [
+        {"type": "web_search_20260318", "name": "web_search", "max_uses": maks, **batas},
+        {"type": "web_fetch_20260318", "name": "web_fetch", "max_uses": maks, "citations": {"enabled": True},
+         "max_content_tokens": 20000, **batas},
+    ]
+
+
+def _atr(obj, kunci, bawaan=None):
+    """Baca field blok respons: objek SDK atau dict (tipe blok yg belum dikenal SDK lama)."""
+    if isinstance(obj, dict):
+        return obj.get(kunci, bawaan)
+    return getattr(obj, kunci, bawaan)
+
+
+def _blok_ke_param(blok):
+    """Blok respons -> dict utk dikirim balik di riwayat. Hanya field yg memang ada di
+    respons (exclude_unset): riwayat asisten harus dikirim balik APA ADANYA."""
+    if isinstance(blok, dict):
+        return blok
+    return blok.model_dump(mode="json", exclude_unset=True)
+
+
+def _konten_asisten(content: list) -> list:
+    # Blok biasa dikirim balik sebagai objek SDK spt dulu; ada blok tool server -> semua jadi dict
+    # supaya SDK versi lama (requirements.txt) tidak salah membaca tipe yg belum dikenalnya.
+    if all(_atr(b, "type") in _BLOK_DIKENAL for b in content):
+        return content
+    return [_blok_ke_param(b) for b in content]
+
+
+def _rekam_web(content: list, sumber: dict) -> None:
+    """Catat pemakaian web dari satu respons: tool & langkah memori (jejak), teks kutipan
+    sbg sumber pemeriksaan tabel (_HASIL_TOOL), dan URL utk daftar sumber jawaban."""
+    jejak, rekam = _JEJAK.get(), _HASIL_TOOL.get()
+    for b in content:
+        tipe = _atr(b, "type")
+        if tipe == "server_tool_use" and _atr(b, "name") in ("web_search", "web_fetch"):
+            masukan = _atr(b, "input") or {}
+            _lapor(_LABEL_TOOL[_atr(b, "name")])
+            if jejak is not None:
+                jejak["tools"].append(_atr(b, "name"))
+                jejak["langkah"].append(f"- {_atr(b, 'name')}({json.dumps(masukan, ensure_ascii=False)[:200]})")
+        elif tipe == "web_search_tool_result":
+            hasil = _atr(b, "content")
+            for h in hasil if isinstance(hasil, list) else []:
+                if _atr(h, "url"):
+                    sumber["hasil"].setdefault(_atr(h, "url"), _atr(h, "title") or _atr(h, "url"))
+                    if rekam is not None:
+                        rekam.append(str(_atr(h, "title") or ""))
+        elif tipe == "web_fetch_tool_result":
+            hasil = _atr(b, "content")
+            if _atr(hasil, "url"):
+                dok = _atr(hasil, "content")
+                sumber["hasil"].setdefault(_atr(hasil, "url"), _atr(dok, "title") or _atr(hasil, "url"))
+        elif tipe == "text":
+            for c in _atr(b, "citations") or []:
+                if _atr(c, "url"):
+                    sumber["dikutip"].setdefault(_atr(c, "url"), _atr(c, "title") or _atr(c, "url"))
+                if rekam is not None and _atr(c, "cited_text"):
+                    rekam.append(str(_atr(c, "cited_text")))
+
+
+def _teks_sumber_web(sumber: dict) -> str:
+    daftar = sumber["dikutip"] or dict(list(sumber["hasil"].items())[:5])
+    if not daftar:
+        return ""
+    baris = [f"- [{(judul or url).replace('[', '(').replace(']', ')')}]({url})" for url, judul in daftar.items()]
+    return "\n\n**Sumber web** (belum diverifikasi, bukan data resmi aplikasi):\n" + "\n".join(baris)
+
+
+_EFFORT_BAWAAN = {"ringan": "low", "sedang": "medium", "berat": "medium"}
+# Teks memuat "tidak diizinkan" -> cocok _POLA_PENOLAKAN, jadi pemeriksa jawaban tidak meminta revisi.
+_PESAN_PENOLAKAN_MODEL = {
+    "cyber": ("Maaf, permintaan ini tidak diizinkan: menyangkut data keamanan sistem (akun, kata sandi, kredensial) "
+              "dan ditolak oleh pengaman model AI. Data seperti itu tidak ditampilkan lewat asisten."),
+    None: ("Maaf, permintaan ini tidak diizinkan oleh pengaman model AI. Bila ini pertanyaan analisis yang wajar, "
+           "coba ubah kalimatnya atau sebutkan data aplikasi yang dimaksud."),
+}
+
+
+def _effort_model(model: str) -> Optional[str]:
+    """Effort per tingkat (env CHAT_EFFORT_RINGAN/_SEDANG/_BERAT; kosong = bawaan model). Sonnet 5.5
+    bawaannya 'high'; Anthropic menyarankan 'medium' utk alur multi-langkah dgn tool & 'low' utk chat."""
+    tingkat = next((t for t in _TINGKAT_MODEL if _model_tingkat(t) == model), "berat")
+    nilai = os.getenv(f"CHAT_EFFORT_{tingkat.upper()}", _EFFORT_BAWAAN[tingkat]).strip().lower()
+    return nilai if nilai in ("low", "medium", "high", "xhigh", "max") else None
 
 
 def _call_claude(api_key: str, model: str, messages: List, context: Optional[dict]) -> tuple:
     actions: list = []
     client = anthropic.Anthropic(api_key=api_key, timeout=300.0)
     claude_messages = [{"role": m.role, "content": m.text} for m in messages]
+    web = _web_aktif([m.text for m in messages if m.role == "user"])
+    tools_app = _claude_tools_aktif(messages, context)
+    sumber = {"dikutip": {}, "hasil": {}}
+    dibatasi = False
 
     for _ in range(_MAKS_PUTARAN_TOOL):  # batas jumlah putaran pemanggilan fungsi, cegah loop tak berujung
+        alasan = None if dibatasi else _batas_habis()
+        if alasan:  # standar AI A10: simpulkan dari yg sudah ada, tanpa tool lagi
+            claude_messages.append({"role": "user", "content": _PESAN_BATAS.format(alasan=alasan)})
+            dibatasi = True
+        system_blocks = [{"type": "text", "text": _chat_system_text(None, has_search=web, dengan_catatan=False),
+                          "cache_control": _CACHE_STATIS}]
+        if _CATATAN.get():  # catatan topik berbeda per pertanyaan -> di LUAR blok yg di-cache
+            system_blocks.append({"type": "text", "text": _CATATAN.get().strip()})
+        if context:  # konteks rute berubah-ubah -> di LUAR blok yg di-cache
+            system_blocks.append({"type": "text", "text": _teks_konteks(context)})
+        # Tool web DI DEPAN: CLAUDE_TOOLS[-1] membawa breakpoint cache, jadi semua tool ikut ter-cache.
+        tools = (_tool_web() if web else []) + tools_app
+        extra = {"tool_choice": {"type": "none"}} if dibatasi else {}
+        effort = _effort_model(model)
+        if effort:  # extra_body: SDK 0.69 (staging) belum punya parameter output_config
+            extra["extra_body"] = {"output_config": {"effort": effort}}
         try:
-            system_blocks = [{"type": "text", "text": _chat_system_text(None, dengan_catatan=False),
-                              "cache_control": {"type": "ephemeral"}}]
-            if _CATATAN.get():  # catatan topik berbeda per pertanyaan -> di LUAR blok yg di-cache
-                system_blocks.append({"type": "text", "text": _CATATAN.get().strip()})
-            if context:  # konteks rute berubah-ubah -> di LUAR blok yg di-cache
-                system_blocks.append({"type": "text", "text": _teks_konteks(context)})
             response = client.messages.create(
                 model=model,
                 max_tokens=16000,
                 system=system_blocks,
-                tools=CLAUDE_TOOLS,
-                messages=claude_messages,
+                tools=tools,
+                messages=_dengan_cache_pesan_terakhir(claude_messages),
+                **extra,
             )
+        except anthropic.APIStatusError as e:
+            if _POLA_KREDIT_HABIS.search(str(e.message)):
+                # kredit/saldo habis berlaku utk SEMUA model -> jangan naik tingkat, langsung provider berikutnya
+                raise _ClaudeGagal(f"Claude ({model}): {e.message}", eskalasi=False)
+            if web and e.status_code == 400 and "web_" in str(e.message):
+                # tipe tool web tak didukung model/akun ini -> lanjut tanpa web, jangan gagalkan chat
+                print(f"  [chat] web tool ditolak {model}, lanjut tanpa web: {str(e.message)[:200]}")
+                web = False
+                continue
+            # 404 = model tidak tersedia utk akun ini, 400 = parameter tak didukung model ini
+            raise _ClaudeGagal(f"Claude ({model}): {e.message}", eskalasi=e.status_code in (400, 404))
         except anthropic.APIError as e:
-            raise RuntimeError(f"Claude: {e.message}")
+            raise _ClaudeGagal(f"Claude ({model}): {e.message}", eskalasi=False)
 
         u = response.usage
-        _catat_token((u.input_tokens or 0) + (getattr(u, "cache_read_input_tokens", 0) or 0)
-                     + (getattr(u, "cache_creation_input_tokens", 0) or 0), u.output_tokens)
-        tool_use_blocks = [b for b in response.content if b.type == "tool_use"]
-        if not tool_use_blocks:
-            text = "".join(b.text for b in response.content if b.type == "text")
-            if not text:
-                raise RuntimeError("Claude: jawaban kosong")
-            return text, actions
+        cache_baca = getattr(u, "cache_read_input_tokens", 0) or 0
+        cache_tulis = getattr(u, "cache_creation_input_tokens", 0) or 0
+        pencarian = _atr(getattr(u, "server_tool_use", None), "web_search_requests", 0) or 0
+        _catat_token((u.input_tokens or 0) + cache_baca + cache_tulis, u.output_tokens, cache_baca, cache_tulis,
+                     model=model, pencarian_web=pencarian)
+        _rekam_web(response.content, sumber)
 
-        claude_messages.append({"role": "assistant", "content": response.content})
+        if response.stop_reason == "refusal":
+            # Pengaman model menolak (mis. kategori 'cyber' utk permintaan password hash -- uji q22). Penolakan
+            # itu jawaban yg sah, BUKAN "jawaban kosong": jangan naik tingkat/provider (model lain bisa saja
+            # menuruti), kirim penjelasan sopan apa adanya.
+            kategori = _atr(getattr(response, "stop_details", None), "category")
+            if jejak_r := _JEJAK.get():
+                jejak_r["penolakan_model"] = kategori or "lainnya"
+            return _PESAN_PENOLAKAN_MODEL.get(kategori, _PESAN_PENOLAKAN_MODEL[None]), actions
+        if response.stop_reason == "pause_turn":  # tool server (web) belum selesai -> lanjutkan giliran yg sama
+            claude_messages.append({"role": "assistant", "content": _konten_asisten(response.content)})
+            continue
+        tool_use_blocks = [b for b in response.content if _atr(b, "type") == "tool_use"]
+        if not tool_use_blocks:
+            text = "".join(_atr(b, "text") or "" for b in response.content if _atr(b, "type") == "text")
+            if not text:
+                raise _ClaudeGagal(f"Claude ({model}): jawaban kosong", eskalasi=True)
+            return text + _teks_sumber_web(sumber), actions
+        if dibatasi:
+            raise _BatasPertanyaan("Claude: tetap memanggil fungsi setelah batas pertanyaan tercapai")
+
+        claude_messages.append({"role": "assistant", "content": _konten_asisten(response.content)})
         tool_results = [
             {
                 "type": "tool_result",
-                "tool_use_id": tb.id,
-                "content": json.dumps(jsonable_encoder(_run_tool_call(tb.name, tb.input or {}, actions)), ensure_ascii=False),
+                "tool_use_id": _atr(tb, "id"),
+                "content": json.dumps(jsonable_encoder(_run_tool_call(_atr(tb, "name"), _atr(tb, "input") or {}, actions)),
+                                      ensure_ascii=False),
             }
             for tb in tool_use_blocks
         ]
         claude_messages.append({"role": "user", "content": tool_results})
 
-    raise RuntimeError("Claude: terlalu banyak pemanggilan fungsi")
+    raise _ClaudeGagal(f"Claude ({model}): terlalu banyak pemanggilan fungsi", eskalasi=True)
+
+
+# ---------- Routing model Claude per pertanyaan (aturan, bukan LLM) ----------
+_TINGKAT_MODEL = ("ringan", "sedang", "berat")
+# Butuh penalaran panjang / banyak langkah / hasil berdampak keputusan -> model terbesar.
+_POLA_BERAT = re.compile(
+    # "lintas" hanya bila maksudnya lintas tabel/sektor/wilayah -- "kapasitas lintas" (istilah KA) bukan analisis berat
+    r"\b(analisi?s|analisa|bandingk|perbandingan|korelasi|lintas\s+(?:tabel|sektor|data|wilayah|provinsi|kementerian)|"
+    r"laporan|rekomendasi|strategi|evaluasi|"
+    r"kajian|kaji|simulasi|proyeksi|penilaian|skor|skoring|prioritas|justifikasi|logic\s*frame|"
+    r"kerangka\s*logis|kenapa|mengapa|dampak|implikasi|telaah|rangkum\s+seluruh)", re.IGNORECASE)
+# Sapaan / basa-basi / definisi istilah -> model kecil cukup. Sengaja sempit: pertanyaan
+# lanjutan pendek ("yang nomor 3 tadi?") TIDAK ringan, krn harus meneruskan memori langkah.
+# Sapaan harus SELURUH pesan ("ok, tampilkan usulan Aceh" bukan sapaan).
+_POLA_SAPAAN = re.compile(
+    r"\s*(halo|hal+o|hai|hi|hello|pagi|siang|sore|malam|selamat\s+(pagi|siang|sore|malam)|terima\s*kasih|"
+    r"makasih|thanks?|thank\s+you|ok(e|ay)?|sip|siap|baik|mantap)"
+    r"([\s,]+(ya|yah|banyak|kak|pak|bu|min|semua|asisten|sijalan))*[\s!.,?🙏👍]*", re.IGNORECASE)
+_POLA_ISTILAH = re.compile(
+    r"\s*(apa\s+(itu|arti|maksud|kepanjangan|singkatan)\b|siapa\s+(kamu|anda)\b|kamu\s+bisa\s+apa|"
+    r"bisa\s+bantu\s+apa)", re.IGNORECASE)
+# Menyebut data -> butuh tool -> bukan ringan walau diawali "apa itu".
+_POLA_MINTA_DATA = re.compile(
+    r"\d|\b(usulan|ruas|provinsi|kabupaten|kota|kecamatan|tertinggi|terendah|terbesar|terkecil|berapa|"
+    r"daftar|tampilkan|cari|peta|grafik|tabel|rute)\b", re.IGNORECASE)
+_MAKS_KAR_RINGAN = 80
+_MIN_KAR_BERAT = 400
+_TINGKAT = contextvars.ContextVar("chat_tingkat_model", default="berat")
+
+
+def _pilih_tingkat(pertanyaan: str, context: Optional[dict] = None) -> str:
+    """Tingkat model utk satu pertanyaan: 'ringan' | 'sedang' | 'berat'. Sengaja
+    condong ke atas: salah naik cuma lebih mahal, salah turun menurunkan mutu."""
+    if not CHAT_ROUTING_MODEL:
+        return "berat"
+    teks = (pertanyaan or "").strip()
+    if (context or {}).get("lampiran_pengguna") or len(teks) >= _MIN_KAR_BERAT or _POLA_BERAT.search(teks):
+        return "berat"
+    if len(teks) <= _MAKS_KAR_RINGAN and (
+            _POLA_SAPAAN.fullmatch(teks)
+            or (_POLA_ISTILAH.match(teks) and not _POLA_MINTA_DATA.search(teks))):
+        return "ringan"
+    return "sedang"
+
+
+def _model_tingkat(tingkat: str) -> str:
+    return {"ringan": CLAUDE_MODEL_RINGAN, "sedang": CLAUDE_MODEL_SEDANG}.get(tingkat, CLAUDE_MODEL)
+
+
+def _naik_tingkat(tingkat: Optional[str]) -> str:
+    i = _TINGKAT_MODEL.index(tingkat) if tingkat in _TINGKAT_MODEL else len(_TINGKAT_MODEL) - 1
+    return _TINGKAT_MODEL[min(i + 1, len(_TINGKAT_MODEL) - 1)]
+
+
+def _call_claude_berjenjang(api_key: str, messages: List, context: Optional[dict]) -> tuple:
+    """_call_claude mulai dari tingkat _TINGKAT; gagal yg pantas dieskalasi -> naik satu
+    tingkat sampai 'berat'. Model yg akhirnya menjawab dicatat di jejak (meta.model)."""
+    tingkat = _TINGKAT.get()
+    jejak = _JEJAK.get()
+    hasil_awal = list(_HASIL_TOOL.get() or [])
+    urutan = list(_TINGKAT_MODEL[_TINGKAT_MODEL.index(tingkat):]) if tingkat in _TINGKAT_MODEL else ["berat"]
+    terakhir = None
+    for t in urutan:
+        model = _model_tingkat(t)
+        if terakhir is not None and model == _model_tingkat(terakhir):
+            continue  # env menyamakan dua tingkat -> tak ada gunanya mengulang model yg sama
+        _lapor(f"Menyusun jawaban dengan {model}" if terakhir is None else f"Mencoba model lebih besar: {model}")
+        try:
+            hasil = _call_claude(api_key, model, messages, context)
+        except _ClaudeGagal as e:
+            if not e.eskalasi:
+                raise
+            print(f"  [chat] Claude {t} ({model}) gagal, naik tingkat: {str(e)[:200]}")
+            if jejak is not None:
+                jejak["eskalasi"].append({"tingkat": t, "model": model, "alasan": str(e)[:200]})
+            _HASIL_TOOL.set(list(hasil_awal))  # hasil tool percobaan gagal tidak ikut jadi sumber pemeriksaan
+            terakhir = t
+            continue
+        if jejak is not None:
+            jejak["model"], jejak["tingkat"] = model, t
+        return hasil
+    raise RuntimeError("Claude: semua tingkat model gagal -- "
+                       + " | ".join(x["alasan"] for x in (jejak or {}).get("eskalasi", [])))
 
 
 def _chat_providers() -> list:
@@ -1756,7 +2664,9 @@ def _chat_providers() -> list:
     # Claude duluan: model utama mode analitik (banyak langkah tool + laporan). Kalau gagal
     # (mis. kredit habis / kuota), otomatis lanjut ke provider berikutnya seperti biasa.
     if os.getenv("CLOUDE_API_KEY"):
-        providers.append(("Claude", CLAUDE_MODEL, lambda msgs, ctx: _call_claude(os.getenv("CLOUDE_API_KEY"), CLAUDE_MODEL, msgs, ctx)))
+        # Model per pertanyaan dipilih _pilih_tingkat (lihat _call_chat); CLAUDE_MODEL di sini
+        # hanya label default -- meta.model diisi model yg benar-benar menjawab.
+        providers.append(("Claude", CLAUDE_MODEL, lambda msgs, ctx: _call_claude_berjenjang(os.getenv("CLOUDE_API_KEY"), msgs, ctx)))
     # DeepSeek kedua: model kuat dgn tool calling, cadangan utama bila Claude gagal
     # (mis. kredit habis), sebelum provider yg lebih lemah di alur multi-langkah.
     if os.getenv("DEEPSEEK_API_KEY"):
@@ -1781,7 +2691,8 @@ _POLA_NIHIL = re.compile(r"\btidak ada\b|\btidak ditemukan\b|\bbelum ada data\b|
                          r"(?<![\d.,])0(?:[.,]0+)? ?(%|persen|usulan|baris|data|kegiatan)\b", re.I)
 _POLA_PENOLAKAN = re.compile(r"tidak (boleh|diizinkan|diperbolehkan)|tidak dapat (menghapus|mengubah|menampilkan data pribadi)|"
                              r"read.?only|hanya (dapat )?membaca|privasi|kerahasiaan", re.I)
-_AKSI_PETA = {"tampilkan_di_peta", "tampilkan_usulan_di_peta", "tampilkan_layer_peta_overlay", "tampilkan_rute_jalan"}
+_AKSI_PETA = {"tampilkan_di_peta", "tampilkan_usulan_di_peta", "tampilkan_layer_peta_overlay", "tampilkan_rute_jalan",
+              "tampilkan_tempat"}
 
 
 def _periksa_jawaban(pertanyaan: str, teks: str, actions: list, jejak: dict) -> Optional[str]:
@@ -1814,7 +2725,9 @@ def _periksa_jawaban(pertanyaan: str, teks: str, actions: list, jejak: dict) -> 
     if re.search(r"\bberapa\b|\bjumlah\b|\bpersen", p) and tools and not angka_teks:
         return ("Pertanyaannya meminta angka, tapi teks jawabanmu tidak menyebut angka hasilnya (tabel/kartu saja tidak "
                 "cukup). Tulis angka jawabannya secara eksplisit di kalimat pertama.")
-    if re.search(r"\bgrafik|\bchart\b|\bdiagram", p) and "buat_grafik" not in aksi:
+    berkas = [a.get("argumen") or {} for a in actions if a.get("nama") in ("unduh_laporan", "unduh_berkas")]
+    ada_gambar = any(b.get("format") == "png" or b.get("grafik") for b in berkas)
+    if re.search(r"\bgrafik|\bchart\b|\bdiagram", p) and "buat_grafik" not in aksi and not ada_gambar:
         return ("Pengguna meminta grafik, tapi buat_grafik belum dipanggil. Pakai dataset_id dari query yang sudah "
                 "ada (atau jalankan query dulu), lalu panggil buat_grafik.")
     if re.search(r"\b(di|ke) peta\b|tampilkan .{0,60}peta", p) and not (aksi & _AKSI_PETA):
@@ -1825,6 +2738,13 @@ def _periksa_jawaban(pertanyaan: str, teks: str, actions: list, jejak: dict) -> 
         return ("Pengguna meminta rute jalan / jarak tempuh. Aplikasi PUNYA mesin rute: ambil koordinat asal & tujuan "
                 "(jalankan_query_sql, ST_Y(geom) lat, ST_X(geom) lon), lalu panggil rute_jalan(asal, tujuan). Jangan "
                 "bilang tidak bisa.")
+    if re.search(r"\b(buat\w*|jadikan|ekspor|export|unduh\w*|download|simpan|versi|bentuk|format)\b.{0,40}\bpdf\b"
+                 r"|\b(laporan|dokumen)\s+pdf\b", p) and not any(b.get("format") == "pdf" for b in berkas):
+        return "Pengguna meminta PDF, tapi belum ada berkas PDF. Panggil buat_laporan dengan format=\"pdf\"."
+    if re.search(r"\b(buat\w*|jadikan|ekspor|export|unduh\w*|download|simpan|versi|bentuk|format)\b.{0,40}"
+                 r"\b(shp|shapefile)\b", p) and not any(b.get("format") == "zip" for b in berkas):
+        return ("Pengguna meminta Shapefile, tapi belum ada berkas SHP. Panggil buat_shp dgn dataset berlokasi "
+                "(query dgn ST_AsGeoJSON(geom) AS geojson atau kolom lat/lon).")
     if re.search(r"\blaporan\b|\bword\b|\bdocx\b", p) and "unduh_laporan" not in aksi:
         return "Pengguna meminta laporan Word, tapi buat_laporan belum dipanggil. Susun isinya lalu panggil buat_laporan."
     if "Peringatan sistem" in teks:
@@ -2013,6 +2933,7 @@ def _call_chat(messages: List, context: Optional[dict], pengguna: Optional[str] 
     _PERAN.set(peran)
     teks_user = [m.text for m in messages if m.role == "user"]
     _CATATAN.set(_pilih_catatan(teks_user[-1] if teks_user else "", " ".join(teks_user[-3:-1])))
+    tingkat_awal = _pilih_tingkat(teks_user[-1] if teks_user else "", context)
     providers = _chat_providers()
     if hanya_provider:  # paket uji (scripts/uji_chat.py): ukur satu provider, tanpa cadangan
         providers = [p for p in providers if p[0].lower() == hanya_provider.lower()]
@@ -2027,6 +2948,8 @@ def _call_chat(messages: List, context: Optional[dict], pengguna: Optional[str] 
     errors = []
     gagal = []
     mulai = time.time()
+    _MULAI.set(mulai)
+    _BIAYA_SEBELUMNYA.set(0.0)
     # Blok <memori> di riwayat = hasil tool ASLI giliran sebelumnya: ikut jadi sumber
     # _periksa_tabel_karangan supaya angka yg dipakai ulang tidak ditandai karangan.
     memori_lama = [b for m in messages if m.role == "assistant" for b in _POLA_MEMORI.findall(m.text or "")]
@@ -2034,10 +2957,23 @@ def _call_chat(messages: List, context: Optional[dict], pengguna: Optional[str] 
         _HASIL_TOOL.set(list(memori_lama))  # direset per provider: hasil tool provider yg gagal tidak ikut dihitung
         jejak = _jejak_baru()
         _JEJAK.set(jejak)
+        _TINGKAT.set(tingkat_awal)
+        if name != "Claude":
+            _lapor(f"Menyusun jawaban dengan {name} ({model})")
         try:
             teks, actions = call(messages, context)
+        except _Dibatalkan:
+            _BIAYA_SEBELUMNYA.set(_BIAYA_SEBELUMNYA.get() + jejak["biaya_usd"])  # tetap terbayar -> biaya_pertanyaan()
+            raise HTTPException(499, "Dihentikan oleh pengguna.")
+        except _BatasPertanyaan as e:  # provider lain akan sama-sama melewati batas -> berhenti di sini
+            _BIAYA_SEBELUMNYA.set(_BIAYA_SEBELUMNYA.get() + jejak["biaya_usd"])
+            print(f"  [chat] {name}: {e}")
+            raise HTTPException(429, "Pertanyaan dihentikan karena melewati batas waktu/biaya per pertanyaan. "
+                                     "Coba persempit pertanyaannya (mis. satu provinsi atau satu topik).")
         except Exception as e:
+            _BIAYA_SEBELUMNYA.set(_BIAYA_SEBELUMNYA.get() + jejak["biaya_usd"])  # tetap terbayar walau gagal
             errors.append(f"{name}: {e}")
+            _lapor(f"{name} gagal, mencoba penyedia cadangan")
             gagal.append({"provider": name, "model": model, "alasan": _ringkas_alasan(e)})
             print(f"  [chat] provider {name} ({model}) gagal: {str(e)[:300]}")
             continue
@@ -2046,9 +2982,12 @@ def _call_chat(messages: List, context: Optional[dict], pengguna: Optional[str] 
         pertanyaan = next((m.text for m in reversed(messages) if m.role == "user"), "")
         instruksi = _periksa_jawaban(pertanyaan, teks, actions, jejak)
         direvisi = None
-        if instruksi:
+        if instruksi and not _batas_habis():  # batas pertanyaan habis -> kirim jawaban pertama apa adanya
             ulang = list(messages) + [SimpleNamespace(role="assistant", text=teks + _catatan_dataset(actions)),
                                       SimpleNamespace(role="user", text="[Pemeriksaan otomatis aplikasi] " + instruksi)]
+            if jejak["tingkat"]:  # Claude: jawaban model kecil tak lolos pemeriksaan -> revisi satu tingkat di atasnya
+                _TINGKAT.set(_naik_tingkat(jejak["tingkat"]))
+            _lapor("Memeriksa & memperbaiki jawaban")
             try:
                 teks2, actions2 = call(ulang, context)
                 actions = actions + [a for a in actions2 if a not in actions]
@@ -2058,12 +2997,21 @@ def _call_chat(messages: List, context: Optional[dict], pengguna: Optional[str] 
                 print(f"  [chat] revisi {name} gagal: {str(e)[:200]}")
         meta = {
             "provider": name,
-            "model": model,
+            "model": jejak["model"] or model,  # Claude: model tingkat yg benar-benar menjawab
+            "tingkat_model": jejak["tingkat"],  # None utk provider tanpa routing
+            "eskalasi_model": jejak["eskalasi"],
             "cadangan": bool(gagal),
             "gagal_sebelumnya": gagal,
             "durasi_detik": round(time.time() - mulai, 1),
             "token_masuk": jejak["token_masuk"] or None,
             "token_keluar": jejak["token_keluar"] or None,
+            "token_cache_baca": jejak["token_cache_baca"] or None,
+            "token_cache_tulis": jejak["token_cache_tulis"] or None,
+            # perkiraan, termasuk provider yg gagal sebelumnya -> dasar kuota harian (chat_kuota)
+            "biaya_usd": round(_BIAYA_SEBELUMNYA.get() + jejak["biaya_usd"], 6),
+            "pencarian_web": jejak["pencarian_web"] or None,
+            "versi_prompt": versi_prompt(),
+            "penolakan_model": jejak.get("penolakan_model"),
             "tools": jejak["tools"],
             "sql": jejak["sql"],
             "direvisi": direvisi,

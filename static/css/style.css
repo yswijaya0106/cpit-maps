@@ -1661,6 +1661,16 @@ td.checklist-cell .ijd-badge { margin-right: 4px; }
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px;
 }
 .chat-msg-loading { color: var(--text-dim); font-style: italic; }
+/* Langkah tugas latar chat (chat_tugas.py): langkah selesai dicentang, yg aktif berputar */
+.chat-progres-kepala { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.chat-progres-kepala .chat-hentikan { margin-left: auto; font-style: normal; }
+.chat-progres { list-style: none; margin: 6px 0 0; padding: 0; font-style: normal; font-size: 12px; }
+.chat-progres li { display: flex; align-items: center; gap: 6px; padding: 1px 0; }
+.chat-progres li.selesai { opacity: .7; }
+.chat-progres li.selesai .bi { color: var(--accent); }
+.chat-progres li.aktif { color: var(--text); }
+/* Atribusi wajib hasil Google Places di luar peta Google (ketentuan Places API) */
+.chat-atribusi-google { margin-left: auto; font-family: Roboto, Arial, sans-serif; font-size: 12px; color: var(--text-dim); }
 #btnChatSummary { margin: 0 10px; width: calc(100% - 20px); }
 .chat-form { display: flex; gap: 6px; padding: 10px; border-top: 1px solid var(--border); }
 .chat-form input {

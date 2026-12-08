@@ -17,7 +17,6 @@ Usage (venv aktif):
 """
 
 import os
-import re
 import sys
 from pathlib import Path
 

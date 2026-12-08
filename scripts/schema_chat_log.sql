@@ -49,3 +49,7 @@ ALTER TABLE chat_log ADD COLUMN IF NOT EXISTS token_cache_tulis INTEGER; -- toke
 ALTER TABLE chat_log ADD COLUMN IF NOT EXISTS biaya_usd     NUMERIC(10, 5); -- perkiraan, bukan tagihan resmi
 ALTER TABLE chat_log ADD COLUMN IF NOT EXISTS pencarian_web INTEGER;
 CREATE INDEX IF NOT EXISTS idx_chat_log_pengguna_waktu ON chat_log (pengguna, waktu);
+
+-- Versi prompt inti + definisi tool (chat_providers.versi_prompt, standar AI A3/A7) utk membandingkan
+-- mutu/biaya antar versi prompt.
+ALTER TABLE chat_log ADD COLUMN IF NOT EXISTS versi_prompt TEXT;

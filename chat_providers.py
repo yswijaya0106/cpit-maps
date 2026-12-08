@@ -760,6 +760,15 @@ def _tool_baca_catatan_pengetahuan(nama=None) -> dict:
     return {"nama": c["nama"], "judul": c["judul"], "isi": c["isi"]}
 
 
+def versi_prompt() -> str:
+    """Sidik prompt + definisi tool (standar AI A3/A7): dicatat per jawaban supaya hasil/biaya antar versi
+    prompt bisa dibandingkan di chat_log. Dihitung saat dipanggil (catatan pengetahuan bisa berubah tanpa restart
+    tapi tidak ikut -- yg dilacak di sini adalah prompt inti & tool)."""
+    import hashlib
+    sumber = CHAT_SYSTEM_PROMPT + json.dumps(CHAT_TOOLS, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha1(sumber.encode("utf-8")).hexdigest()[:10]
+
+
 def _jejak_baru() -> dict:
     # token_masuk = SEMUA token input (termasuk yg dibaca/ditulis cache, spt dulu, supaya
     # angka lama tetap sebanding); rincian cache terpisah di token_cache_baca/_tulis.
@@ -2236,7 +2245,12 @@ CLAUDE_TOOLS = [
     for t in CHAT_TOOLS
 ]
 # prompt caching: definisi tool + system prompt statis sama di tiap permintaan -> di-cache
-CLAUDE_TOOLS[-1] = {**CLAUDE_TOOLS[-1], "cache_control": {"type": "ephemeral"}}
+# Bagian statis (tools + system, ~15-22 rb token/putaran) di-cache 1 jam: dgn TTL bawaan 5 menit, jeda antar
+# pertanyaan > 5 menit (lalu lintas staging) membuat prefiks ini ditulis ulang (1,25x) di tiap pertanyaan.
+# Breakpoint 1 jam harus mendahului breakpoint 5 menit (pesan terakhir) -- urutan tools -> system -> messages.
+_TTL_CACHE_STATIS = os.getenv("CHAT_CACHE_TTL", "1h").strip()
+_CACHE_STATIS = {"type": "ephemeral", **({"ttl": _TTL_CACHE_STATIS} if _TTL_CACHE_STATIS in ("1h",) else {})}
+CLAUDE_TOOLS[-1] = {**CLAUDE_TOOLS[-1], "cache_control": _CACHE_STATIS}
 
 
 _CACHE = {"type": "ephemeral"}
@@ -2287,11 +2301,28 @@ def _daftar_env(nama: str, bawaan: str = "") -> list:
     return [x.strip().lower() for x in (os.getenv(nama, bawaan) or "").split(",") if x.strip()]
 
 
-def _web_aktif() -> bool:
+# Tool web (versi dinamis) menambah ~7-11 rb token di SETIAP putaran tool walau tak dipakai -> hanya
+# disertakan bila pertanyaan (atau 2 sebelumnya) memang menyinggung info di luar database.
+_POLA_PERLU_WEB = re.compile(
+    r"\b(berita|terbaru|terkini|internet|online|web|situs|website|google|sumber\s+(?:web|luar|berita)|"
+    r"regulasi|peraturan|undang|permen|perpres|kebijakan\s+terbaru|harga|tarif|cuaca|kurs|update|"
+    r"hari\s+ini|minggu\s+ini|bulan\s+ini|tahun\s+ini|sekarang|saat\s+ini|tren\s+global|referensi|https?://)",
+    re.IGNORECASE)
+
+
+def _perlu_web(teks_user: list) -> bool:
+    if os.getenv("CHAT_WEB_SELALU", "0").strip().lower() in ("1", "true", "ya", "on"):
+        return True
+    return bool(_POLA_PERLU_WEB.search(" ".join(teks_user[-3:])))
+
+
+def _web_aktif(teks_user: Optional[list] = None) -> bool:
     if os.getenv("CHAT_WEB", "1").strip().lower() in ("0", "false", "tidak", "off"):
         return False
     peran = _PERAN.get()
-    return peran is None or peran in _daftar_env("CHAT_WEB_PERAN", "admin,user")
+    if peran is not None and peran not in _daftar_env("CHAT_WEB_PERAN", "admin,user"):
+        return False
+    return teks_user is None or _perlu_web(teks_user)
 
 
 def _tool_web() -> list:
@@ -2372,11 +2403,22 @@ def _teks_sumber_web(sumber: dict) -> str:
     return "\n\n**Sumber web** (belum diverifikasi, bukan data resmi aplikasi):\n" + "\n".join(baris)
 
 
+_EFFORT_BAWAAN = {"ringan": "low", "sedang": "medium", "berat": "medium"}
+
+
+def _effort_model(model: str) -> Optional[str]:
+    """Effort per tingkat (env CHAT_EFFORT_RINGAN/_SEDANG/_BERAT; kosong = bawaan model). Sonnet 5.5
+    bawaannya 'high'; Anthropic menyarankan 'medium' utk alur multi-langkah dgn tool & 'low' utk chat."""
+    tingkat = next((t for t in _TINGKAT_MODEL if _model_tingkat(t) == model), "berat")
+    nilai = os.getenv(f"CHAT_EFFORT_{tingkat.upper()}", _EFFORT_BAWAAN[tingkat]).strip().lower()
+    return nilai if nilai in ("low", "medium", "high", "xhigh", "max") else None
+
+
 def _call_claude(api_key: str, model: str, messages: List, context: Optional[dict]) -> tuple:
     actions: list = []
     client = anthropic.Anthropic(api_key=api_key, timeout=300.0)
     claude_messages = [{"role": m.role, "content": m.text} for m in messages]
-    web = _web_aktif()
+    web = _web_aktif([m.text for m in messages if m.role == "user"])
     sumber = {"dikutip": {}, "hasil": {}}
     dibatasi = False
 
@@ -2386,7 +2428,7 @@ def _call_claude(api_key: str, model: str, messages: List, context: Optional[dic
             claude_messages.append({"role": "user", "content": _PESAN_BATAS.format(alasan=alasan)})
             dibatasi = True
         system_blocks = [{"type": "text", "text": _chat_system_text(None, has_search=web, dengan_catatan=False),
-                          "cache_control": _CACHE}]
+                          "cache_control": _CACHE_STATIS}]
         if _CATATAN.get():  # catatan topik berbeda per pertanyaan -> di LUAR blok yg di-cache
             system_blocks.append({"type": "text", "text": _CATATAN.get().strip()})
         if context:  # konteks rute berubah-ubah -> di LUAR blok yg di-cache
@@ -2394,6 +2436,9 @@ def _call_claude(api_key: str, model: str, messages: List, context: Optional[dic
         # Tool web DI DEPAN: CLAUDE_TOOLS[-1] membawa breakpoint cache, jadi semua tool ikut ter-cache.
         tools = (_tool_web() if web else []) + CLAUDE_TOOLS
         extra = {"tool_choice": {"type": "none"}} if dibatasi else {}
+        effort = _effort_model(model)
+        if effort:  # extra_body: SDK 0.69 (staging) belum punya parameter output_config
+            extra["extra_body"] = {"output_config": {"effort": effort}}
         try:
             response = client.messages.create(
                 model=model,
@@ -2456,7 +2501,9 @@ def _call_claude(api_key: str, model: str, messages: List, context: Optional[dic
 _TINGKAT_MODEL = ("ringan", "sedang", "berat")
 # Butuh penalaran panjang / banyak langkah / hasil berdampak keputusan -> model terbesar.
 _POLA_BERAT = re.compile(
-    r"\b(analisi?s|analisa|bandingk|perbandingan|korelasi|lintas|laporan|rekomendasi|strategi|evaluasi|"
+    # "lintas" hanya bila maksudnya lintas tabel/sektor/wilayah -- "kapasitas lintas" (istilah KA) bukan analisis berat
+    r"\b(analisi?s|analisa|bandingk|perbandingan|korelasi|lintas\s+(?:tabel|sektor|data|wilayah|provinsi|kementerian)|"
+    r"laporan|rekomendasi|strategi|evaluasi|"
     r"kajian|kaji|simulasi|proyeksi|penilaian|skor|skoring|prioritas|justifikasi|logic\s*frame|"
     r"kerangka\s*logis|kenapa|mengapa|dampak|implikasi|telaah|rangkum\s+seluruh)", re.IGNORECASE)
 # Sapaan / basa-basi / definisi istilah -> model kecil cukup. Sengaja sempit: pertanyaan
@@ -2886,6 +2933,7 @@ def _call_chat(messages: List, context: Optional[dict], pengguna: Optional[str] 
             # perkiraan, termasuk provider yg gagal sebelumnya -> dasar kuota harian (chat_kuota)
             "biaya_usd": round(_BIAYA_SEBELUMNYA.get() + jejak["biaya_usd"], 6),
             "pencarian_web": jejak["pencarian_web"] or None,
+            "versi_prompt": versi_prompt(),
             "tools": jejak["tools"],
             "sql": jejak["sql"],
             "direvisi": direvisi,

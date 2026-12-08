@@ -229,6 +229,18 @@
   `tampilkan_layer_peta_overlay` action with the stored spelling; a miss
   returns `mungkin_maksud`. Note `chat_pengetahuan/arus_perdagangan.md`.
   Claude errors matching credit/billing/quota no longer escalate tiers.
+  **Token efficiency (8 Dec 2026, measured on staging):** each tool round re-sent
+  ~22 k fixed tokens (system 4.7 k + 23 app tools 9.8 k + dynamic web tools 7.6 k),
+  so 8-12 rounds = 180-270 k input. Now: web tools only when the last 3 user
+  messages match `_POLA_PERLU_WEB` (news/latest/regulation/price/... ;
+  `CHAT_WEB_SELALU=1` restores always-on); static breakpoints (tools, system)
+  use `ttl: 1h` (`CHAT_CACHE_TTL`, last-message breakpoint stays 5 min);
+  effort per tier via `extra_body.output_config` (`CHAT_EFFORT_RINGAN/_SEDANG/_BERAT`,
+  default low/medium/medium; Sonnet 5.5's own default is high); "lintas" only
+  routes to Opus as lintas tabel/sektor/data/wilayah/provinsi (not "kapasitas
+  lintas"); real prices for gpt-4o-mini / gemini-2.5-flash-lite / grok-3-mini in
+  `_HARGA` (they were billed at the 3/15 fallback, ~20x, eating quotas);
+  `versi_prompt()` (hash of core prompt + tools) logged in `chat_log.versi_prompt`.
   **DeepSeek (7 Oct 2026)** is second: OpenAI-compatible
   (`api.deepseek.com/chat/completions`) via `_call_openai_compatible`, default
   `deepseek-v4-pro` (`deepseek-flash` is cheaper). Thinking mode is on by

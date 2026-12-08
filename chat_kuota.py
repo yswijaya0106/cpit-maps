@@ -30,6 +30,11 @@ _HARGA = {
     "claude-sonnet-5-5": (2.00, 10.00, 0.10),
     "claude-sonnet-5": (2.00, 10.00, 0.20),
     "claude-haiku-5-5": (0.10, 0.50, 0.01),
+    # Provider cadangan (harga publik per Des 2026; ubah di sini bila berubah). Tanpa entri ini model
+    # tsb dihitung dgn harga cadangan 3/15 -- ~20x terlalu mahal utk gpt-4o-mini -> kuota habis semu.
+    "gpt-4o-mini": (0.15, 0.60, 0.075),
+    "gemini-2.5-flash-lite": (0.10, 0.40, 0.025),
+    "grok-3-mini": (0.30, 0.50, 0.075),
 }
 _HARGA_PENCARIAN_WEB = 0.01  # USD per pencarian web_search (10 USD / 1.000)
 

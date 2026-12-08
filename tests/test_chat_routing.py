@@ -331,7 +331,7 @@ def test_web_sumber_dikutip_dan_pause_turn(klien):
                                        cache_creation_input_tokens=0,
                                        server_tool_use=SimpleNamespace(web_search_requests=1))),
     ]})
-    teks, _ = cp._call_claude("kunci", "m", _pesan(), None)
+    teks, _ = cp._call_claude("kunci", "m", _pesan("berita terbaru harga aspal 2026"), None)
     assert teks.startswith("Harga naik 5%.")
     assert "**Sumber web** (belum diverifikasi" in teks
     assert "[Harga Aspal](https://contoh.go.id/a)" in teks
@@ -346,7 +346,7 @@ def test_web_sumber_dikutip_dan_pause_turn(klien):
 
 def test_web_tanpa_kutipan_pakai_hasil_teratas(klien):
     k, _ = klien({"m": [_resp(_blok_web() + [_teks("Ringkasan.")], _usage())]})
-    teks, _ = cp._call_claude("kunci", "m", _pesan(), None)
+    teks, _ = cp._call_claude("kunci", "m", _pesan("berita terbaru harga aspal"), None)
     assert "contoh.go.id/a" in teks and "contoh.com/b" in teks
 
 
@@ -358,6 +358,71 @@ def test_web_ditolak_lanjut_tanpa_web(klien):
     resp = httpx.Response(400, request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"))
     galat = cp.anthropic.BadRequestError("tools.0: web_search_20260318 not supported", response=resp, body=None)
     k, _ = klien({"m": [galat, _resp([_teks("tanpa web")], _usage())]})
-    teks, _ = cp._call_claude("kunci", "m", _pesan(), None)
+    teks, _ = cp._call_claude("kunci", "m", _pesan("cari berita terbaru jalan tol"), None)
     assert teks == "tanpa web"
     assert not any(t.get("type", "").startswith("web_") for t in k.request[-1]["tools"])
+
+
+# ---------- efisiensi token (Des 2026) ----------
+
+@pytest.mark.parametrize("riwayat,perlu", [
+    (["berapa usulan IJD di Aceh?"], False),
+    (["tampilkan jalur kereta api Banten di peta"], False),
+    (["apa berita terbaru jalan tol Trans Sumatera?"], True),
+    (["berapa harga aspal saat ini?"], True),
+    (["regulasi terbaru soal jalan daerah"], True),
+    (["cari berita jalan tol", "ok", "lanjutkan"], True),  # 2 pertanyaan sebelumnya ikut dihitung
+])
+def test_tool_web_hanya_bila_perlu(riwayat, perlu):
+    cp._PERAN.set(None)
+    assert cp._web_aktif(riwayat) is perlu
+
+
+def test_tool_web_selalu_lewat_env(monkeypatch):
+    monkeypatch.setenv("CHAT_WEB_SELALU", "1")
+    cp._PERAN.set(None)
+    assert cp._web_aktif(["berapa usulan di Aceh"]) is True
+
+
+def test_pertanyaan_data_tanpa_tool_web_dan_cache_1_jam(klien):
+    k, _ = klien({"m": [_resp([_teks("ok")], _usage())]})
+    cp._call_claude("kunci", "m", _pesan("berapa usulan IJD di Aceh?"), None)
+    req = k.request[0]
+    assert not any(t.get("type", "").startswith("web_") for t in req["tools"])
+    assert req["tools"][-1]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert req["system"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    akhir = req["messages"][-1]["content"][-1]["cache_control"]
+    assert akhir == {"type": "ephemeral"}  # pesan terakhir tetap 5 menit (breakpoint 1 jam harus di depan)
+
+
+@pytest.mark.parametrize("pertanyaan,tingkat", [
+    ("Stasiun kereta api mana saja di Jawa Barat dan bagaimana utilisasi kapasitas lintasnya?", "sedang"),
+    ("analisis lintas sektor jalan dan pelabuhan di Sumut", "berat"),
+    ("bandingkan data lintas provinsi", "berat"),
+])
+def test_routing_kata_lintas(pertanyaan, tingkat):
+    assert cp._pilih_tingkat(pertanyaan) == tingkat
+
+
+def test_effort_per_tingkat(monkeypatch, klien):
+    assert cp._effort_model(cp.CLAUDE_MODEL_SEDANG) == "medium"
+    assert cp._effort_model(cp.CLAUDE_MODEL_RINGAN) == "low"
+    assert cp._effort_model(cp.CLAUDE_MODEL) == "medium"
+    monkeypatch.setenv("CHAT_EFFORT_SEDANG", "")
+    assert cp._effort_model(cp.CLAUDE_MODEL_SEDANG) is None  # kosong = bawaan model
+    monkeypatch.setenv("CHAT_EFFORT_SEDANG", "high")
+    k, _ = klien({cp.CLAUDE_MODEL_SEDANG: [_resp([_teks("ok")], _usage())]})
+    cp._call_claude("kunci", cp.CLAUDE_MODEL_SEDANG, _pesan(), None)
+    assert k.request[0]["extra_body"] == {"output_config": {"effort": "high"}}
+
+
+def test_versi_prompt_stabil_dan_berubah_bila_prompt_berubah(monkeypatch):
+    v1 = cp.versi_prompt()
+    assert len(v1) == 10 and v1 == cp.versi_prompt()
+    monkeypatch.setattr(cp, "CHAT_SYSTEM_PROMPT", cp.CHAT_SYSTEM_PROMPT + " ")
+    assert cp.versi_prompt() != v1
+
+
+def test_harga_provider_cadangan_bukan_harga_default():
+    # gpt-4o-mini: 1 juta input + 100 rb output = 0,15 + 0,06 USD (dulu dihitung 3 + 1,5 = 4,5 USD)
+    assert chat_kuota.biaya_usd("gpt-4o-mini", 1_000_000, 100_000) == pytest.approx(0.21)

@@ -10604,9 +10604,9 @@ def _catat_chat_log(pengguna, peran, pertanyaan, meta=None, actions=None, galat=
                 "INSERT INTO chat_log (pengguna, peran, pertanyaan, provider, model, cadangan, gagal_sebelumnya, "
                 "durasi_detik, token_masuk, token_keluar, tools, sql_dijalankan, dataset_ids, galat, "
                 "catatan, direvisi, sql_galat, tingkat_model, token_cache_baca, token_cache_tulis, "
-                "biaya_usd, pencarian_web) "
+                "biaya_usd, pencarian_web, versi_prompt) "
                 "VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
-                "%s, %s) "
+                "%s, %s, %s) "
                 "RETURNING id",
                 (
                     pengguna, peran, (pertanyaan or "")[:4000], meta.get("provider"), meta.get("model"),
@@ -10618,7 +10618,7 @@ def _catat_chat_log(pengguna, peran, pertanyaan, meta=None, actions=None, galat=
                     galat,
                     meta.get("catatan") or [], meta.get("direvisi"), meta.get("sql_galat") or [],
                     meta.get("tingkat_model"), meta.get("token_cache_baca"), meta.get("token_cache_tulis"),
-                    meta.get("biaya_usd"), meta.get("pencarian_web"),
+                    meta.get("biaya_usd"), meta.get("pencarian_web"), meta.get("versi_prompt"),
                 ),
             )
             return cur.fetchone()["id"]

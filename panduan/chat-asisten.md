@@ -8,6 +8,15 @@
   Claude → DeepSeek → Groq → Grok → OpenAI → Gemini depending on which API
   keys exist (`_llm_plain` in app.py has its own order: Groq → Grok →
   OpenAI → Claude → DeepSeek → Gemini).
+  **Model picker (9 Dec 2026):** the panel's "Model AI" dropdown sends
+  `provider` in the request body (`ChatRequest.provider`): `otomatis`/empty
+  = the fallback chain above; `claude`/`deepseek`
+  (`chat_providers.PILIHAN_PROVIDER`) = that provider only, through
+  `_call_chat(hanya_provider=...)`, with no fallback. If it fails, the 502
+  tells the user to pick Otomatis. Any other value → 400.
+  `GET /api/chat/provider-pilihan` reports which choices have an API key;
+  the frontend disables the ones that don't and keeps the choice in
+  localStorage (`chatModelPilihan`). Tests: `tests/test_chat_pilih_model.py`.
   The model gets a compact context of the currently viewed route plus
   `CHAT_TOOLS`: three original fixed read-only helpers (search/detail/
   KML-geometry of usulan, calling existing parameterized-query functions)

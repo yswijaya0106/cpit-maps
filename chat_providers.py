@@ -2694,6 +2694,17 @@ def _call_claude_berjenjang(api_key: str, messages: List, context: Optional[dict
                        + " | ".join(x["alasan"] for x in (jejak or {}).get("eskalasi", [])))
 
 
+# Provider yg boleh dipilih pengguna di panel chat (selain "otomatis" = rantai
+# cadangan _chat_providers). Kunci = nilai `provider` di POST /api/chat(/tugas).
+PILIHAN_PROVIDER = {"claude": "Claude", "deepseek": "DeepSeek"}
+
+
+def pilihan_provider() -> list:
+    """Pilihan model utk panel chat + apakah API key-nya diisi (tanpa memanggil provider)."""
+    aktif = {nama for nama, _, _ in _chat_providers()}
+    return [{"id": k, "nama": v, "tersedia": v in aktif} for k, v in PILIHAN_PROVIDER.items()]
+
+
 def _chat_providers() -> list:
     """Provider yang API key-nya diisi di .env, urut prioritas (yang free-tier-nya
     paling longgar duluan) — dicoba satu per satu di _call_chat sampai ada yang
@@ -2974,7 +2985,7 @@ def _call_chat(messages: List, context: Optional[dict], pengguna: Optional[str] 
     _CATATAN.set(_pilih_catatan(teks_user[-1] if teks_user else "", " ".join(teks_user[-3:-1])))
     tingkat_awal = _pilih_tingkat(teks_user[-1] if teks_user else "", context)
     providers = _chat_providers()
-    if hanya_provider:  # paket uji (scripts/uji_chat.py): ukur satu provider, tanpa cadangan
+    if hanya_provider:  # pilihan model di panel chat / paket uji (uji_chat.py): satu provider, tanpa cadangan
         providers = [p for p in providers if p[0].lower() == hanya_provider.lower()]
         if not providers:
             raise HTTPException(400, f"Provider '{hanya_provider}' tidak aktif (API key kosong?)")
@@ -3064,4 +3075,7 @@ def _call_chat(messages: List, context: Optional[dict], pengguna: Optional[str] 
         return teks, actions, meta
 
     # Pesan ringkas utk pengguna (alasan per provider); pesan asli sudah di log server.
-    raise HTTPException(502, "Semua provider LLM gagal — " + " | ".join(f"{g['provider']}: {g['alasan']}" for g in gagal))
+    alasan = " | ".join(f"{g['provider']}: {g['alasan']}" for g in gagal)
+    if hanya_provider:  # dipilih pengguna / paket uji: tidak ada cadangan
+        raise HTTPException(502, f"Provider yang dipilih gagal — {alasan}. Pilih model 'Otomatis' agar dicoba provider lain.")
+    raise HTTPException(502, "Semua provider LLM gagal — " + alasan)

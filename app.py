@@ -400,6 +400,9 @@ class ChatMessage(BaseModel):
 class ChatRequest(BaseModel):
     messages: List[ChatMessage]
     context: Optional[dict] = None
+    # Pilihan model di panel chat: "claude" / "deepseek" (hanya provider itu, tanpa
+    # cadangan) atau kosong/"otomatis" (rantai cadangan biasa, chat_providers._chat_providers).
+    provider: Optional[str] = None
 
 
 @app.get("/api/config")
@@ -10714,6 +10717,13 @@ def _siapkan_chat(payload: ChatRequest, request: Request) -> dict:
     di thread permintaan, sebelum jawaban disusun (sinkron atau sbg tugas latar)."""
     if not payload.messages:
         raise HTTPException(400, "Tidak ada pesan")
+    pilihan = (payload.provider or "").strip().lower()
+    if pilihan in ("", "otomatis"):
+        provider = None
+    elif pilihan in chat_providers.PILIHAN_PROVIDER:
+        provider = chat_providers.PILIHAN_PROVIDER[pilihan]
+    else:
+        raise HTTPException(400, f"Pilihan model tidak dikenal: {payload.provider}")
     ident = _resolve_identity(request) or {}
     # Lampiran (chat_unggahan.py): frontend hanya mengirim id; deskripsi & hak akses
     # disusun di server dari registri, hanya utk lampiran milik pengguna ini.
@@ -10731,6 +10741,7 @@ def _siapkan_chat(payload: ChatRequest, request: Request) -> dict:
             context["lampiran_pengguna"] = {"cara_pakai": chat_unggahan.CARA_PAKAI, "berkas": desk}
     return {"messages": payload.messages, "context": context or None, "pengguna": ident.get("username"),
             "peran": getattr(request.state, "role", None), "tabel_boleh": tabel_boleh, "pdf_boleh": pdf_boleh,
+            "provider": provider,
             "pertanyaan": next((m.text for m in reversed(payload.messages) if m.role == "user"), "")}
 
 
@@ -10740,7 +10751,8 @@ def _jawab_chat(siap: dict) -> dict:
     pengguna, peran, pertanyaan = siap["pengguna"], siap["peran"], siap["pertanyaan"]
     chat_providers.atur_lampiran(siap["tabel_boleh"], siap["pdf_boleh"])
     try:
-        reply, actions, meta = chat_providers._call_chat(siap["messages"], siap["context"], pengguna, peran)
+        reply, actions, meta = chat_providers._call_chat(siap["messages"], siap["context"], pengguna, peran,
+                                                        hanya_provider=siap.get("provider"))
     except HTTPException as e:
         # biaya percobaan yg gagal/dihentikan tetap dihitung kuota harian (chat_kuota.pemakaian)
         _catat_chat_log(pengguna, peran, pertanyaan, meta={"biaya_usd": chat_providers.biaya_pertanyaan_gagal()},
@@ -10869,6 +10881,13 @@ def chat_umpan_balik(payload: ChatUmpanBalik, request: Request):
         if cur.rowcount == 0:
             raise HTTPException(404, "Jawaban tidak ditemukan")
     return {"ok": True}
+
+
+@app.get("/api/chat/provider-pilihan")
+def chat_provider_pilihan():
+    """Pilihan model utk panel chat (Otomatis/Claude/DeepSeek) + mana yg API key-nya
+    diisi. Tanpa memanggil provider (gratis); status saldo ada di status-provider (admin)."""
+    return {"pilihan": chat_providers.pilihan_provider()}
 
 
 @app.get("/api/chat/status-provider")

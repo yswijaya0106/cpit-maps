@@ -933,7 +933,7 @@ async function sendChatMessage(text) {
     const res = await fetch("/api/chat/tugas", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ messages: chatHistoryPayload(), context: buildChatContext() }),
+      body: JSON.stringify({ messages: chatHistoryPayload(), context: buildChatContext(), provider: chatModelDipilih() }),
     });
     if (!res.ok) throw await chatGalatRespons(res);
     const { tugas_id: tugasId } = await res.json();
@@ -1107,6 +1107,41 @@ function chatPercakapanBaru() {
   document.getElementById("chatInput")?.focus();
 }
 
+/* ---------- Pilihan model AI: Otomatis / Claude / DeepSeek ----------
+   Disimpan per browser (localStorage). "otomatis" = rantai cadangan server
+   (Claude -> DeepSeek -> ...); Claude/DeepSeek = hanya provider itu (tanpa cadangan).
+   Pilihan yg API key-nya kosong di server dinonaktifkan (GET /api/chat/provider-pilihan). */
+const CHAT_MODEL_KUNCI = "chatModelPilihan";
+
+function chatModelDipilih() {
+  const v = document.getElementById("chatModel")?.value || "otomatis";
+  return v === "otomatis" ? null : v;
+}
+
+async function initChatModel() {
+  const sel = document.getElementById("chatModel");
+  if (!sel) return;
+  try {
+    const simpan = localStorage.getItem(CHAT_MODEL_KUNCI);
+    if (simpan && [...sel.options].some((o) => o.value === simpan)) sel.value = simpan;
+  } catch (e) { /* storage diblokir: pakai Otomatis */ }
+  sel.addEventListener("change", () => {
+    try { localStorage.setItem(CHAT_MODEL_KUNCI, sel.value); } catch (e) { /* abaikan */ }
+  });
+  try {
+    const res = await fetch("/api/chat/provider-pilihan");
+    if (!res.ok) return;
+    const { pilihan } = await res.json();
+    for (const p of pilihan || []) {
+      const opt = [...sel.options].find((o) => o.value === p.id);
+      if (!opt) continue;
+      opt.disabled = !p.tersedia;
+      opt.textContent = p.tersedia ? p.nama : `${p.nama} (tidak aktif)`;
+    }
+    if (sel.selectedOptions[0]?.disabled) sel.value = "otomatis";
+  } catch (e) { /* gagal cek: semua pilihan tetap bisa dipilih, server yg menolak */ }
+}
+
 function bindChatPanel() {
   const toggleBtn = document.getElementById("btnChatToggle");
   const panel = document.getElementById("chatPanel");
@@ -1119,6 +1154,7 @@ function bindChatPanel() {
   const statusBtn = document.getElementById("chatStatusBtn");
   statusBtn?.addEventListener("click", chatTampilkanStatusProvider);
   document.getElementById("chatBaru")?.addEventListener("click", chatPercakapanBaru);
+  initChatModel();
   input.addEventListener("focus", renderChatKonteks); // konteks bisa berubah selama panel terbuka
 
   toggleBtn.addEventListener("click", () => {

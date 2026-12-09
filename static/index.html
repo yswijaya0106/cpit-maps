@@ -1349,6 +1349,15 @@
           <div class="chat-konteks" id="chatKonteks" hidden></div>
           <!-- Lampiran berkas utk dianalisis AI (chat.js chatUnggahBerkas, chat_unggahan.py) -->
           <div class="chat-lampiran" id="chatLampiran" hidden></div>
+          <!-- Pilihan model AI (chat.js initChatModel, GET /api/chat/provider-pilihan) -->
+          <div class="chat-model">
+            <label for="chatModel"><i class="bi bi-cpu"></i> Model AI</label>
+            <select id="chatModel" title="Otomatis: Claude dulu, bila gagal pindah ke DeepSeek lalu provider lain. Claude/DeepSeek: hanya model itu, tanpa cadangan.">
+              <option value="otomatis">Otomatis</option>
+              <option value="claude">Claude</option>
+              <option value="deepseek">DeepSeek</option>
+            </select>
+          </div>
           <form id="chatForm" class="chat-form">
             <button type="button" class="chat-lampir-btn" id="chatLampirBtn"
               title="Lampirkan berkas utk dianalisis AI: SHP (.zip atau .shp+.dbf+.shx+.prj), GeoJSON/KML/KMZ/GPKG, Excel/CSV, PDF (maks 50 MB). Bisa juga seret ke panel ini."

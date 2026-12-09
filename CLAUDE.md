@@ -1,6 +1,8 @@
 # CLAUDE.md
 
-Guidance for Claude Code in this repository. Keep this file short (target
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+Keep this file short (target
 < 250 lines): it is loaded into every session. Put feature detail in
 [panduan/](panduan/) and link it from the index below.
 
@@ -38,8 +40,9 @@ are cited in older notes but are not in this checkout.
 
 Windows: the bare `python` resolves to the Microsoft Store stub unless the
 venv is active — run `.venv\Scripts\Activate.ps1` first (PowerShell may need
-`Set-ExecutionPolicy -Scope Process RemoteSigned`). Then `python app.py`
-(uvicorn with reload, port from `.env`, default 8000).
+`Set-ExecutionPolicy -Scope Process RemoteSigned`). macOS/Linux:
+`source .venv/bin/activate`. Then `python app.py` (uvicorn with reload, port
+from `.env`, default 8000).
 
 `.env` (copy `.env.example`): `GOOGLE_MAPS_API_KEY` is mandatory
 (`/api/config` 500s without it, which breaks the whole frontend); `PG_*` for
@@ -78,8 +81,17 @@ Run `pip install -r requirements.txt` on staging after it changes.
   gate under Run). [road_safety.py](road_safety.py) /
   [urban_darat.py](urban_darat.py) — Darat-moda profile builders (logic only;
   routes stay in app.py, see "Multi-modal transport data").
-- Checks: `python -m pytest` (unit tests in [tests/](tests/), no DB needed),
-  `ruff check --select E9,F .`, and `.github/workflows/ci.yml` (lint, test,
+- Other logic-only modules (the route stays in app.py, same pattern):
+  `map_print.py` (cetak peta PDF/DOCX), `cer_awp1.py` (experimental CER
+  AWP-1), `rantai_pasok.py` (koridor komoditas), `rak_llaj.py` (partial RAK
+  LLAJ score), `chat_dataset.py` / `chat_unggahan.py` (chat datasets and
+  attachments), `shared_cache.py` (SharedCache), `shp_kolom.py` (DBF-safe
+  column names), `wilayah_id.py` / `wilayah_pulau.py` (BPS region refs,
+  island groups). Each is covered in the matching panduan file.
+- Checks: `python -m pytest` (unit tests in [tests/](tests/), no DB needed;
+  one test: `python -m pytest tests/test_ijd_score.py -k <name>`),
+  `ruff check --select E9,F .`, and `.github/workflows/ci.yml` (Python 3.12;
+  compileall, lint, test with `PG_PORT=1` so a test that touches the DB fails,
   gitleaks) on every PR/push. Beyond that, verify by hitting endpoints or
   `scripts/smoke_check.py --save` / `--check` for a before/after diff.
 - [map_layer_labels.py](map_layer_labels.py) — `MAP_LAYER_LABELS` /
